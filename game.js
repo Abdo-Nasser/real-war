@@ -108,7 +108,7 @@ function updateCamera(dt) {
 /* Real-world alignment: GPS position + compass heading                */
 /* ------------------------------------------------------------------ */
 // The game frame is the gyro's arbitrary start direction. geo.off rotates it to true north:  compass bearing = game yaw + geo.off
-const geo = { fix: null, off: 0, src: 'none', cx: 0, cy: 0, abs: null, manual: false, denied: false, watching: false };
+const geo = { fix: null, off: 0, trim: 0, src: 'none', cx: 0, cy: 0, abs: null, manual: false, denied: false, watching: false };
 window.addEventListener('deviceorientationabsolute', (e) => { if (e.alpha != null) geo.abs = e; });
 function startGeo() {
   if (geo.watching || !navigator.geolocation) { if (!navigator.geolocation) geo.denied = true; return; }
@@ -143,7 +143,7 @@ function realPos(r) {
   // 3rd axis: height difference, only trusted when BOTH phones report a decent GPS altitude (it is usually 10-30 m off, so it is rarely used)
   let dy = 0;
   if (typeof geo.fix.alt === 'number' && typeof r.alt === 'number' && geo.fix.aacc > 0 && geo.fix.aacc <= 6 && r.aacc > 0 && r.aacc <= 6) dy = Math.max(-15, Math.min(15, r.alt - geo.fix.alt));
-  return { az: Math.atan2(e, n) - geo.off, dist: Math.min(80, Math.max(2.5, d)), d, dy };
+  return { az: Math.atan2(e, n) - geo.off - geo.trim, dist: Math.min(80, Math.max(2.5, d)), d, dy };
 }
 // manual fix: point the crosshair at a friend and tap ALIGN -> their GPS bearing becomes "where I'm looking"
 function alignTo() {
@@ -152,7 +152,7 @@ function alignTo() {
   for (const r of roster.values()) { if (r.id === net.id || r.lat == null) continue; const e = (r.lon - me.lon) * RAD * Math.cos(me.lat * RAD), n = (r.lat - me.lat) * RAD, d = Math.hypot(e, n) * 6371000; if (d > 6 && (!best || d < best.d)) best = { r, d, b: Math.atan2(e, n) }; }
   if (!best) return banner('NEED A FRIEND >6 m AWAY');
   const f = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
-  geo.off = best.b - Math.atan2(f.x, -f.z); geo.manual = true; geo.src = 'manual';
+  geo.off = best.b - Math.atan2(f.x, -f.z); geo.trim = 0; geo.manual = true; geo.src = 'manual';
   banner(`ALIGNED TO ${best.r.name}`);
   updateTeamHud();
 }
@@ -782,7 +782,15 @@ function drawRadar() {
   };
   for (const d of drones) plot(d.g.position, d.boss ? '#ff3050' : '#ffa000', d.boss ? 9 : 6);
   for (const s of shots) plot(s.m.position, '#ff8090', 3);
-  for (const a of avatars.values()) plot(a.g.position, '#' + colorOf(a.id).toString(16).padStart(6, '0'), 7);
+  for (const a of avatars.values()) {
+    const sn = visionOn() ? seenFresh(a.id) : null, col = BEACONS[(roster.get(a.id) || {}).bc | 0].hex;
+    if (sn) {                       // camera has the beacon: exact bearing, distance from GPS
+      const rp = realPos(roster.get(a.id)), dd = rp ? rp.d : 8;
+      plot(new THREE.Vector3(Math.sin(sn.az) * dd, 0, -Math.cos(sn.az) * dd), col, 8);
+      c.strokeStyle = col; c.lineWidth = 2; const rel = relAngle(new THREE.Vector3(Math.sin(sn.az), 0, -Math.cos(sn.az))), dr = Math.min(1, dd / CFG.radarRange) * (R - 6);
+      c.beginPath(); c.arc(R + Math.sin(rel) * dr, R - Math.cos(rel) * dr, 12, 0, 7); c.stroke();
+    } else { c.globalAlpha = visionOn() ? 0.45 : 1; plot(a.g.position, col, 6); c.globalAlpha = 1; }   // GPS-only: approximate
+  }
   if (G.mode === 'coop') for (const r of roster.values()) { if (r.id === net.id || r.elim) continue; const rp = realPos(r); if (rp) plot(new THREE.Vector3(Math.sin(rp.az) * rp.dist, 0, -Math.cos(rp.az) * rp.dist), '#' + colorOf(r.id).toString(16).padStart(6, '0'), 6); }
   c.fillStyle = '#7dffb0'; c.beginPath(); c.arc(R, R, 4, 0, 7); c.fill();
 }
@@ -1060,7 +1068,7 @@ const BEACONS = [
   { name: 'BLUE', hex: '#2a6bff', h: 225, tol: 25 },
   { name: 'YELLOW', hex: '#ffd800', h: 52, tol: 16 },
 ];
-const vis = { camOk: false, on: localStorage.getItem('rw_vision') !== '0', min: Number(localStorage.getItem('rw_vismin') || 0.004), sat: 0.55, val: 0.45, last: null, lastT: 0 };
+const vis = { camOk: false, on: localStorage.getItem('rw_vision') !== '0', min: Number(localStorage.getItem('rw_vismin') || 0.004), sat: 0.55, val: 0.45, maxFrac: 0.25, last: null, lastT: 0 };
 const bcv = document.createElement('canvas'); bcv.width = bcv.height = 64;
 const bctx = bcv.getContext('2d', { willReadFrequently: true });
 const visionOn = () => G.mode === 'pvp' && vis.camOk && vis.on;
@@ -1094,7 +1102,53 @@ function beaconTarget() {
   }
   return best;
 }
+// ---- full-frame tracking: where on screen is each friend's beacon? That gives an EXACT bearing (gyro frame) for the radar,
+// and, compared with their GPS bearing, a continuous correction of this phone's compass error (geo.trim).
+const seen = new Map();   // player id -> { az, el, t }
+const tcv = document.createElement('canvas'); tcv.width = 160; tcv.height = 90;
+const tctx = tcv.getContext('2d', { willReadFrequently: true });
+const _ray = new THREE.Vector3();
+let trackT = 0;
+function trackBeacons() {
+  const v = $('cam');
+  if (!v || !v.videoWidth || v.readyState < 2) return null;
+  const vw = v.videoWidth, vh = v.videoHeight, W = window.innerWidth, H = window.innerHeight;
+  tctx.drawImage(v, 0, 0, 160, 90);
+  const d = tctx.getImageData(0, 0, 160, 90).data;
+  const n = [0, 0, 0, 0], sx = [0, 0, 0, 0], sy = [0, 0, 0, 0];
+  for (let p = 0, i = 0; i < d.length; i += 4, p++) {
+    const r = d[i], g = d[i + 1], b = d[i + 2], mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    if (mx < vis.val * 255 || mx - mn < vis.sat * mx) continue;
+    const dl = mx - mn;
+    let h = mx === r ? ((g - b) / dl) % 6 : mx === g ? (b - r) / dl + 2 : (r - g) / dl + 4;
+    h = (h * 60 + 360) % 360;
+    for (let k = 0; k < 4; k++) { let dh = Math.abs(h - BEACONS[k].h); if (dh > 180) dh = 360 - dh; if (dh <= BEACONS[k].tol) { n[k]++; sx[k] += p % 160; sy[k] += (p / 160) | 0; break; } }
+  }
+  const sc = Math.max(W / vw, H / vh) * (zoom || 1);
+  camera.updateMatrixWorld();
+  const out = [];
+  for (const r of roster.values()) {
+    if (r.id === net.id || r.elim || r.down || !r.dep || r.bc == null) continue;
+    const k = r.bc;
+    if (n[k] < 5 || n[k] > 160 * 90 * vis.maxFrac) continue;                 // too small = noise; too big = a coloured wall, not a person
+    const px = (sx[k] / n[k] + 0.5) * (vw / 160), py = (sy[k] / n[k] + 0.5) * (vh / 90);
+    const scx = W / 2 + (px - vw / 2) * sc, scy = H / 2 + (py - vh / 2) * sc;
+    _ray.set((scx / W) * 2 - 1, -(scy / H) * 2 + 1, 0.5).unproject(camera).normalize();
+    const az = Math.atan2(_ray.x, -_ray.z), el = Math.asin(Math.max(-1, Math.min(1, _ray.y)));
+    seen.set(r.id, { az, el, t: performance.now() });
+    out.push({ id: r.id, k, n: n[k], az });
+    // compass correction: GPS says the friend is at bearing b (needs distance), the camera says it is at az -> shift the trim
+    const rp = realPos(r);
+    if (rp && rp.d >= 8) {
+      let delta = rp.az - az; delta = Math.atan2(Math.sin(delta), Math.cos(delta));
+      if (Math.abs(delta) < 0.9) geo.trim = Math.max(-Math.PI, Math.min(Math.PI, geo.trim + delta * Math.min(0.12, (rp.d - 6) / 30)));
+    }
+  }
+  return out;
+}
+const seenFresh = (id) => { const s2 = seen.get(id); return s2 && performance.now() - s2.t < 3000 ? s2 : null; };
 function updateRoi(dt) {
+  if (visionOn()) { trackT -= dt; if (trackT <= 0) { trackT = 0.16; trackBeacons(); } }
   const roi = $('roi');
   if (!dbgOn || !visionOn()) { roi.style.display = 'none'; return; }
   const px = roiPx(); roi.style.display = 'block'; roi.style.width = roi.style.height = px + 'px'; roi.style.margin = `${-px / 2}px 0 0 ${-px / 2}px`;
@@ -1103,7 +1157,7 @@ function updateRoi(dt) {
     vis.lastT = 0.15; const f = scanBeacons(); vis.last = f;
     const hit = f && beaconTarget();
     roi.style.borderColor = hit ? '#ff4655' : '#7dffb0';
-    $('roiTxt').innerHTML = f ? f.map((v, k) => `<span style="color:${BEACONS[k].hex}">${(v * 100).toFixed(1)}</span>`).join(' · ') + (hit ? ' · HIT' : '') : 'no camera frame';
+    $('roiTxt').innerHTML = (f ? f.map((v, k) => `<span style="color:${BEACONS[k].hex}">${(v * 100).toFixed(1)}</span>`).join(' · ') + (hit ? ' · HIT' : '') : 'no camera frame') + `<br><small>compass ${geo.src} ${(geo.off * 57.3).toFixed(0)}° trim ${(geo.trim * 57.3).toFixed(0)}° · seen ${[...seen.keys()].filter(seenFresh).length}</small>`;
   }
 }
 
@@ -1540,5 +1594,5 @@ loadModels().then(() => {
 }).catch((e) => { $('goBtn').disabled = false; $('goBtn').textContent = 'START ANYWAY'; $('status').textContent = 'Asset error: ' + ((e && e.stack) || e); console.error(e); });
 
 window.__audio = { AK, setCtx(c) { ac = c; bus = null; noiseBuf = null; ensureBus(); }, setOff(o) { sfxOff = o; } };
-window.__rw = { vis, BEACONS, scanBeacons, beaconTarget, setDbg, avatarHitT, geo, realPos, alignTo, avatars, sendRel, avatarHit, net, roster, die, respawn, onNet, G, drones, shots, camera, look, fire, startWave, step, throwGrenade, reload, swapWeapon, setScope, resetGame, getLoadout, curSlot, buildViewmodel, updateViewmodel }; // debug handle
+window.__rw = { seen, geo2: geo, trackBeacons, vis, BEACONS, scanBeacons, beaconTarget, setDbg, avatarHitT, geo, realPos, alignTo, avatars, sendRel, avatarHit, net, roster, die, respawn, onNet, G, drones, shots, camera, look, fire, startWave, step, throwGrenade, reload, swapWeapon, setScope, resetGame, getLoadout, curSlot, buildViewmodel, updateViewmodel }; // debug handle
 requestAnimationFrame(loop);
