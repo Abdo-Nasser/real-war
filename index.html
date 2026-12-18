@@ -130,6 +130,7 @@
   #alignBtn{pointer-events:auto;border:1px solid var(--cy);background:rgba(10,16,24,.75);color:var(--cy);font:800 10px var(--font);font-stretch:condensed;letter-spacing:.15em;padding:3px 8px;text-transform:uppercase}#alignBtn:active{background:rgba(64,224,255,.3)}
   #roi{position:absolute;left:50%;top:50%;border:2px solid #7dffb0;box-shadow:0 0 0 1px rgba(0,0,0,.6);pointer-events:none}
   #roiTxt{position:absolute;left:50%;top:calc(50% + 70px);transform:translateX(-50%);font-size:12px;font-weight:800;letter-spacing:.1em;text-shadow:0 1px 3px #000;white-space:nowrap}
+  #qBtn{position:absolute;bottom:4px;left:50%;transform:translateX(-50%);pointer-events:auto;border:1px solid rgba(255,255,255,.35);background:rgba(10,16,24,.6);color:#cfd9e3;font:800 10px var(--font);font-stretch:condensed;letter-spacing:.15em;padding:2px 10px;text-transform:uppercase}
   #visBtn,#myBeacon,#calBtn,#calRst,#blinkBtn{pointer-events:auto;border:1px solid var(--acc);background:rgba(10,16,24,.75);color:var(--acc);font:800 10px var(--font);font-stretch:condensed;letter-spacing:.15em;padding:3px 8px;text-transform:uppercase}
   #team u{display:inline-block;width:8px;height:8px;flex:none;box-shadow:0 0 0 1px rgba(0,0,0,.6)}
   #geoBox{flex-wrap:wrap;max-width:260px}
@@ -158,6 +159,7 @@
   <div id="feed"></div>
   <div id="banner"></div>
   <div id="tag">HEADSHOT</div>
+  <button id="qBtn"></button>
   <div id="bl">
     <div id="wpn"><canvas id="wicon" width="224" height="92"></canvas><div id="winfo"><div id="wname">—</div><div id="wskin"></div></div><div id="ammo">30</div></div>
     <div class="stat2" id="armorbar"><svg viewBox="0 0 24 24"><path d="M12 2l8 3v6c0 5-3.5 9-8 11-4.5-2-8-6-8-11V5z"/></svg><div class="bar"><div id="armor"></div></div><b id="arnum">0</b></div>

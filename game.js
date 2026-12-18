@@ -35,8 +35,18 @@ const CFG = {
 /* ------------------------------------------------------------------ */
 /* Renderer / scene                                                    */
 /* ------------------------------------------------------------------ */
-const renderer = new THREE.WebGLRenderer({ canvas: $('gl'), alpha: true, antialias: true });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+/* ---- quality / low-end mode: 2 = HIGH, 1 = MEDIUM, 0 = LOW. AUTO measures the frame rate and steps down (and back up) by itself ---- */
+const QCFG = [
+  { name: 'LOW', pr: 0.75, fx: 0.34, casings: false, radarEvery: 3, roiEvery: 2, trackEvery: 4 },
+  { name: 'MED', pr: 1.25, fx: 0.67, casings: true, radarEvery: 2, roiEvery: 1, trackEvery: 3 },
+  { name: 'HIGH', pr: 2, fx: 1, casings: true, radarEvery: 1, roiEvery: 1, trackEvery: 2 },
+];
+const cores = navigator.hardwareConcurrency || 8, mem = navigator.deviceMemory || 4;
+const guess = (cores <= 2 || mem <= 1) ? 0 : (cores <= 4 || mem <= 2) ? 1 : 2;   // first guess from the hardware; AUTO then corrects it from the real frame rate
+const Q = { pref: localStorage.getItem('rw_q') || 'auto', level: guess, cap: guess, lowEvals: 0, highEvals: 0, acc: 0, frames: 0, radarN: 0 };
+if (Q.pref !== 'auto') Q.level = Math.max(0, Math.min(2, Number(Q.pref)));
+const renderer = new THREE.WebGLRenderer({ canvas: $('gl'), alpha: true, antialias: guess >= 2 });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, QCFG[Q.level].pr));
 renderer.setClearColor(0x000000, 0);
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(62, 1, 0.05, 120);
@@ -69,6 +79,22 @@ function resize() {
 }
 window.addEventListener('resize', resize);
 resize();
+function qLabel() { return 'GFX: ' + (Q.pref === 'auto' ? 'AUTO · ' : '') + QCFG[Q.level].name; }
+function applyQuality() {
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, QCFG[Q.level].pr));
+  resize();
+  const b = document.getElementById('qBtn'); if (b) b.textContent = qLabel();
+}
+// called every frame with the real (unclamped) frame time
+function watchFps(dtReal) {
+  if (Q.pref !== 'auto' || !G.running || document.hidden) { Q.acc = 0; Q.frames = 0; return; }
+  Q.acc += dtReal; Q.frames++;
+  if (Q.acc < 2.5) return;
+  const fps = Q.frames / Q.acc; Q.acc = 0; Q.frames = 0; Q.fps = fps;
+  if (fps < 24) { Q.highEvals = 0; if (++Q.lowEvals >= 2 && Q.level > 0) { Q.level--; Q.lowEvals = 0; applyQuality(); banner('GRAPHICS: ' + QCFG[Q.level].name + ' (AUTO)'); } }
+  else if (fps > 56 && Q.level < Q.cap) { Q.lowEvals = 0; if (++Q.highEvals >= 3) { Q.level++; Q.highEvals = 0; applyQuality(); } }
+  else { Q.lowEvals = 0; Q.highEvals = 0; }
+}
 
 /* ------------------------------------------------------------------ */
 /* Look controls: gyro on phones, drag on desktop                      */
@@ -390,9 +416,11 @@ function addFx(map, color, p, s0, s1, life, vel = null, grav = 0, op = 1) {
 // glow flash + hot star + shockwave ring + flying sparks
 function burst(pos, color, size, n = 1, life = 0.35) {
   addFx(tex.glow, color, pos, size * 0.5, size * 1.8, life);
-  addFx(tex.star, 0xffffff, pos, size * 0.35, size * 1.2, life * 0.6);
-  addFx(tex.ring, color, pos, size * 0.2, size * (n > 1 ? 3.4 : 1.6), life * 1.3, null, 0, 0.8);
-  const cnt = n === 1 ? 4 : n * 2;
+  if (Q.level > 0) {
+    addFx(tex.star, 0xffffff, pos, size * 0.35, size * 1.2, life * 0.6);
+    addFx(tex.ring, color, pos, size * 0.2, size * (n > 1 ? 3.4 : 1.6), life * 1.3, null, 0, 0.8);
+  }
+  const cnt = Math.max(1, Math.round((n === 1 ? 4 : n * 2) * QCFG[Q.level].fx));
   for (let i = 0; i < cnt; i++) {
     const v = new THREE.Vector3(rnd(-1, 1), rnd(-0.6, 1.2), rnd(-1, 1)).normalize().multiplyScalar(size * rnd(1.2, n === 1 ? 2.5 : 4));
     addFx(tex.glow, i % 3 === 0 ? 0xffffff : color, pos, Math.max(0.05, size * 0.16), 0, life * rnd(0.8, 1.6), v, 4);
@@ -491,7 +519,7 @@ function fire() {
 }
 
 function ejectCasing(w) {
-  if (!vm.info) return;
+  if (!vm.info || !QCFG[Q.level].casings) return;
   const m = new THREE.Mesh(geoCase, w.sound === 'revolver' ? matBrass : matBrass);
   m.position.copy(viewToWorld(viewPoint(vm.info.eject), 0.45)); scene.add(m);
   const v = new THREE.Vector3(rnd(0.8, 1.4), rnd(0.9, 1.7), rnd(0.2, 0.9)).applyQuaternion(camera.quaternion);
@@ -838,7 +866,7 @@ function updateHud(dt) {
   if (vigT > 0) { vigT -= dt; if (vigT <= 0) hud.vig.style.boxShadow = 'inset 0 0 120px 30px rgba(255,0,30,0)'; }
   if (hitT > 0) { hitT -= dt; if (hitT <= 0) hud.hit.style.opacity = 0; }
   if (bannerT > 0) { bannerT -= dt; if (bannerT <= 0) hud.banner.style.opacity = 0; }
-  drawRadar();
+  if (Q.radarN++ % QCFG[Q.level].radarEvery === 0) drawRadar();
 }
 
 /* ------------------------------------------------------------------ */
@@ -945,6 +973,7 @@ let last = performance.now();
 function loop(now) {
   requestAnimationFrame(loop);
   const dt = Math.min(0.1, (now - last) / 1000);
+  watchFps((now - last) / 1000);
   last = now;
   const portrait = window.innerHeight > window.innerWidth && window.innerWidth <= 900;
   if (G.running && !portrait) step(dt);
@@ -1162,7 +1191,7 @@ function startVisionLoop() {
   if (vloop) return; vloop = true;
   const v = $('cam');
   const tick = () => {
-    if (visionOn()) { sampleRoi(); if ((vtick++ & 1) === 0) trackBeacons(); }
+    if (visionOn()) { if (vtick % QCFG[Q.level].roiEvery === 0) sampleRoi(); if (vtick % QCFG[Q.level].trackEvery === 0) trackBeacons(); vtick++; }
     if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(tick); else setTimeout(tick, 45);
   };
   if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(tick); else setTimeout(tick, 45);
@@ -1650,6 +1679,13 @@ $('visBtn').addEventListener('click', () => setVis(!vis.on));
 const setBlink = (v) => { vis.blink = v; localStorage.setItem('rw_blink', v ? '1' : '0'); $('blinkBtn').textContent = v ? 'BLINK: ON' : 'BLINK: OFF'; for (const a of [...rhist, ...thist]) a.length = 0; banner(v ? 'FLASHING BEACONS REQUIRED' : 'STEADY BEACONS ALLOWED'); };
 $('blinkBtn').textContent = vis.blink ? 'BLINK: ON' : 'BLINK: OFF';
 $('blinkBtn').addEventListener('click', () => setBlink(!vis.blink));
+$('qBtn').addEventListener('click', () => {   // AUTO -> HIGH -> MED -> LOW -> AUTO
+  const order = ['auto', '2', '1', '0'], nx = order[(order.indexOf(String(Q.pref)) + 1) % 4];
+  Q.pref = nx; localStorage.setItem('rw_q', nx);
+  Q.level = nx === 'auto' ? Q.cap : Number(nx); Q.lowEvals = Q.highEvals = 0;
+  applyQuality();
+});
+$('qBtn').textContent = qLabel();
 $('calBtn').addEventListener('click', calibrateColor);
 $('calRst').addEventListener('click', resetCal);
 $('calRst').style.display = Object.keys(cal).length ? '' : 'none';
@@ -1706,5 +1742,5 @@ loadModels().then(() => {
 }).catch((e) => { $('goBtn').disabled = false; $('goBtn').textContent = 'START ANYWAY'; $('status').textContent = 'Asset error: ' + ((e && e.stack) || e); console.error(e); });
 
 window.__audio = { AK, setCtx(c) { ac = c; bus = null; noiseBuf = null; ensureBus(); }, setOff(o) { sfxOff = o; } };
-window.__rw = { rhist, blinkState, sampleRoi, startVisionLoop, setBlink, calibrateColor, resetCal, cal: () => cal, seen, geo2: geo, trackBeacons, vis, BEACONS, scanBeacons, beaconTarget, setDbg, avatarHitT, geo, realPos, alignTo, avatars, sendRel, avatarHit, net, roster, die, respawn, onNet, G, drones, shots, camera, look, fire, startWave, step, throwGrenade, reload, swapWeapon, setScope, resetGame, getLoadout, curSlot, buildViewmodel, updateViewmodel }; // debug handle
+window.__rw = { watchFps, burst, fx, Q, QCFG, renderer, rhist, blinkState, sampleRoi, startVisionLoop, setBlink, calibrateColor, resetCal, cal: () => cal, seen, geo2: geo, trackBeacons, vis, BEACONS, scanBeacons, beaconTarget, setDbg, avatarHitT, geo, realPos, alignTo, avatars, sendRel, avatarHit, net, roster, die, respawn, onNet, G, drones, shots, camera, look, fire, startWave, step, throwGrenade, reload, swapWeapon, setScope, resetGame, getLoadout, curSlot, buildViewmodel, updateViewmodel }; // debug handle
 requestAnimationFrame(loop);

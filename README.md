@@ -59,3 +59,6 @@ Cameras differ: one phone may see a friend's GREEN as more yellow, or washed out
 
 ### Blinking beacons
 A beacon now **flashes** (~3.3 Hz); a steady red shirt or coloured wall does not count. The camera is sampled on every video frame; a colour is accepted only if it is seen both lit and dark within ~1 s, so it must be a real flashing beacon. The `?beacon=N` page flashes automatically (add `&steady=1` for a steady screen). Use **BLINK: ON/OFF** in the squad panel to allow steady beacons (LED vest) — the DEBUG line marks each colour `~` (flashing, accepted) or `=` (steady, ignored). If CAL COLOR says there's no colour, tap again: it may have caught the dark phase.
+
+### Low-end mode (GFX button, bottom centre of the HUD)
+`GFX: AUTO · HIGH/MED/LOW` — tap to cycle AUTO → HIGH → MED → LOW. **AUTO** guesses from the phone (CPU cores / RAM) and then measures the real frame rate: below ~24 fps for 5 s it steps down a level, and back up after ~8 s above ~56 fps. Lower levels: render resolution 2x/1.25x/0.75x, fewer sparks and no star/ring effects on LOW, no ejected casings on LOW, radar redrawn less often, camera-beacon scanning at a lower rate, and anti-aliasing off on weak phones. Hits, damage and networking are identical at every level.
