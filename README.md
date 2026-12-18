@@ -30,3 +30,6 @@ in models.js (barrel must end up along +z, up +y).
 - Friends type the code and tap **JOIN ROOM** (or open the shared `?room=CODE` link). Joining mid-game works.
 - Everyone fights the same drones and waves. Each player has **3 lives**: when you die you respawn after ~3.5 s (2.5 s spawn protection); at 0 lives you are eliminated and watch. When the whole squad is out, the match ends with a scoreboard; the host can restart.
 - Host-authoritative over WebRTC (PeerJS). Drones orbit each player's own start direction — phones aren't compass-aligned, so friends see the same drones from different real-world directions.
+
+### Versus mode
+Host picks **MODE: VERSUS** before CREATE ROOM. No drones: each opponent appears as a virtual soldier (name tag, radar blip) 7 m away, strafing. Head and body hits (and grenades) are checked on the shooter's phone and applied to the victim, who then loses armor/HP; kills score +200. 3 lives each, last one standing wins.

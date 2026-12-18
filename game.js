@@ -241,11 +241,12 @@ const G = {
   score: 0, wave: 0, best: Number(localStorage.getItem('rw_best') || 0),
   toSpawn: 0, spawnT: 0, bossPending: false, interT: 0,
   kills: 0, time: 0,
-  lives: 3, elim: false, respawnT: 0, invuln: 0, over: false, name: 'PLAYER',
+  lives: 3, elim: false, respawnT: 0, invuln: 0, over: false, name: 'PLAYER', mode: 'coop', yaw0: 0, lastHit: null,
 };
 const LIVES = 3;
 const roster = new Map();   // peer id -> {id,name,lives,elim,down,score,kills}
-let droneSeq = 0, shotSeq = 0, netT = 0;
+let droneSeq = 0, shotSeq = 0, netT = 0, roomMode = 'coop';
+const avatars = new Map();   // versus: opponent id -> {g, mat, ph, flash, id}
 const drones = [], shots = [], fx = [], grenades = [], tracers = [];
 
 /* ------------------------------------------------------------------ */
@@ -415,6 +416,7 @@ function fire() {
   if (w.burst) { G.burstLeft = w.burst - 1; G.burstT = w.burstGap; }
   shotFx(w);
   fireRays(w, sl.skin);
+  if (G.mode === 'pvp') sendRel('*', { t: 'pf' });
   return true;
 }
 
@@ -457,6 +459,14 @@ function fireRays(w, skin) {
       const t = raySphere(dir, s.m.position, 0.32);
       if (t > 0 && t < bt) { bt = t; best = s; kind = 'shot'; }
     }
+    let avHead = false;
+    for (const a of avatars.values()) {
+      const sc = a.g.scale.x;
+      let t = raySphere(dir, a.g.position.clone().addScaledVector(HEAD_OFF, sc), 0.2 * sc);
+      if (t > 0 && t < bt) { bt = t; best = a; kind = 'av'; avHead = true; }
+      t = raySphere(dir, a.g.position.clone().addScaledVector(BODY_OFF, sc), 0.5 * sc);
+      if (t > 0 && t < bt) { bt = t; best = a; kind = 'av'; avHead = false; }
+    }
     const end = dir.clone().multiplyScalar(best ? bt : 40);
     tracer(muzzle, end, col);
     if (kind === 'drone') {
@@ -465,6 +475,8 @@ function fireRays(w, skin) {
       const crit = Math.sqrt(Math.max(0, perp2)) < best.r * CFG.critFrac;
       const falloff = 1 - (1 - w.minMul) * Math.min(1, bt / w.range);
       damageDrone(best, w.dmg * falloff * (crit ? CFG.critMul : 1), end, crit);
+    } else if (kind === 'av') {
+      avatarHit(best, w.dmg * (1 - (1 - w.minMul) * Math.min(1, bt / w.range)), avHead, end);
     } else if (kind === 'shot') {
       shotDown(best);
       G.score += 25; SFX.hit(); hitMarker(false);
@@ -605,6 +617,7 @@ function explode(pos) {
       damageDrone(d, CFG.grenadeDmg * (0.3 + 0.7 * f), d.g.position, false);
     }
   }
+  for (const a of avatars.values()) { const dist = a.g.position.distanceTo(pos); if (dist < CFG.grenadeRadius) avatarHit(a, 90 * (0.3 + 0.7 * (1 - dist / CFG.grenadeRadius)), false, a.g.position); }
   for (const s of shots.slice()) {
     if (s.m.position.distanceTo(pos) < CFG.grenadeRadius) { shotDown(s); G.score += 25; }
   }
@@ -667,9 +680,9 @@ function banner(t) { hud.banner.textContent = t; hud.banner.style.opacity = 1; b
 function hitMarker(crit) { hud.hit.className = crit ? 'crit' : ''; hud.hit.style.opacity = 1; hitT = 0.15; }
 function flashScreen(a) { hud.flash.style.opacity = a; setTimeout(() => (hud.flash.style.opacity = 0), 30); }
 
-function hurt(amount, fromPos) {
+function hurt(amount, fromPos, crit) {
   if (!G.alive || G.invuln > 0) return;
-  const head = Math.random() < 0.28;
+  const head = crit === undefined ? Math.random() < 0.28 : crit;
   let dmg = amount;
   if (head) { dmg = amount * (1 + 0.8 * (1 - G.headRed)); showTag('HEADSHOT'); }
   else if (G.armor > 0) {
@@ -715,6 +728,7 @@ function drawRadar() {
   };
   for (const d of drones) plot(d.g.position, d.boss ? '#ff3050' : '#ffa000', d.boss ? 9 : 6);
   for (const s of shots) plot(s.m.position, '#ff8090', 3);
+  for (const a of avatars.values()) plot(a.g.position, '#' + colorOf(a.id).toString(16).padStart(6, '0'), 7);
   c.fillStyle = '#7dffb0'; c.beginPath(); c.arc(R, R, 4, 0, 7); c.fill();
 }
 
@@ -735,7 +749,7 @@ function updateHud(dt) {
   $('hpnum').textContent = Math.max(0, Math.ceil(G.hp)); $('arnum').textContent = Math.ceil(G.armor);
   if (tagT > 0) { tagT -= dt; if (tagT <= 0) $('tag').style.opacity = 0; }
   hud.score.textContent = G.score;
-  hud.wave.textContent = `WAVE ${Math.max(1, G.wave)}`;
+  hud.wave.textContent = G.mode === 'pvp' ? 'VERSUS' : `WAVE ${Math.max(1, G.wave)}`;
   const gr = G.gCd > 0;
   hud.gren.textContent = gr ? `GRENADE ${G.gCd.toFixed(0)}s` : 'GRENADE READY';
   hud.gcd.style.clipPath = `inset(0 0 ${gr ? 100 - (G.gCd / CFG.grenadeCd) * 100 : 100}% 0)`;
@@ -886,7 +900,8 @@ function step(dt) {
   }
   if (G.invuln > 0) G.invuln -= dt;
   if (!G.alive && !G.elim && !G.over && G.respawnT > 0) { G.respawnT -= dt; if (G.respawnT <= 0) respawn(); }
-  if (net.isHost) waveLogic(dt);
+  if (net.isHost && G.mode === 'coop') waveLogic(dt);
+  updateAvatars(dt);
   netTick(dt);
 
   for (const d of drones.slice()) {
@@ -923,6 +938,7 @@ function step(dt) {
     g.t += dt; g.vel.y -= 6 * dt; g.m.position.addScaledVector(g.vel, dt); g.m.rotation.x += dt * 9;
     let hit = g.t > 1.4 || g.m.position.y < -1.8;
     if (!hit) for (const d of drones) if (d.g.position.distanceTo(g.m.position) < d.r + 0.15) { hit = true; break; }
+    if (!hit) for (const a of avatars.values()) if (a.g.position.distanceTo(g.m.position) < 0.7) { hit = true; break; }
     if (hit) { const p = g.m.position.clone(); removeFrom(grenades, g, g.m); explode(p); }
   }
 
@@ -964,21 +980,90 @@ function resetGame() {
     score: 0, wave: 0, toSpawn: 0, bossPending: false, interT: 1.5, kills: 0, alive: true, running: true,
     lives: LIVES, elim: false, respawnT: 0, invuln: 0, over: false,
   });
-  droneSeq = 0; shotSeq = 0; netT = 0;
+  droneSeq = 0; shotSeq = 0; netT = 0; G.lastHit = null; clearAvatars();
+  if (net.mode === 'host') G.mode = roomMode; else if (net.mode === 'solo') G.mode = 'coop';
+  fwd.set(0, 0, -1).applyQuaternion(camera.quaternion); G.yaw0 = Math.atan2(fwd.x, -fwd.z);
   const old = new Map(roster); roster.clear();
   roster.set(net.id, row());
-  if (net.mode === 'host') for (const id of net.conns.keys()) roster.set(id, { id, name: (old.get(id) || {}).name || 'ALLY', lives: LIVES, elim: false, down: false, score: 0, kills: 0 });
+  if (net.mode === 'host') for (const id of net.conns.keys()) roster.set(id, { id, name: (old.get(id) || {}).name || 'ALLY', lives: LIVES, elim: false, down: false, dep: false, score: 0, kills: 0 });
   setScope(false); buildViewmodel(); updateWeaponHud();
-  banner('GET READY'); updateTeamHud();
-  if (net.mode === 'host') { bcast({ t: 'new' }); pushPlayers(); }
+  banner(G.mode === 'pvp' ? 'VERSUS — LAST ONE STANDING' : 'GET READY'); updateTeamHud();
+  if (net.mode === 'host') { bcast({ t: 'new', mode: G.mode }); pushPlayers(); }
   if (net.mode === 'client') sendHost({ t: 'ready' });   // host answers with the drones that are already flying
+}
+
+/* ------------------------------------------------------------------ */
+/* Versus: opponents appear as virtual soldiers around you             */
+/* ------------------------------------------------------------------ */
+const AV_COL = [0x40e0ff, 0xff4655, 0xffb020, 0xc77dff];
+const colorOf = (id) => { let h = 0; for (const ch of String(id)) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return AV_COL[h % AV_COL.length]; };
+const avGeo = { body: new THREE.CapsuleGeometry(0.26, 0.5, 4, 12), head: new THREE.SphereGeometry(0.17, 16, 12), visor: new THREE.BoxGeometry(0.22, 0.06, 0.1), plate: new THREE.BoxGeometry(0.3, 0.26, 0.06) };
+const HEAD_OFF = new THREE.Vector3(0, 0.68, 0), BODY_OFF = new THREE.Vector3(0, 0.05, 0);
+function nameSprite(name, color) {
+  const cv = document.createElement('canvas'); cv.width = 256; cv.height = 64;
+  const c = cv.getContext('2d'); c.font = '800 34px sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle';
+  c.lineWidth = 6; c.strokeStyle = 'rgba(0,0,0,.85)'; c.strokeText(name, 128, 32);
+  c.fillStyle = '#' + color.toString(16).padStart(6, '0'); c.fillText(name, 128, 32);
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(cv), transparent: true, depthWrite: false, toneMapped: false }));
+  sp.scale.set(1.3, 0.33, 1); sp.position.y = 1.15;
+  return sp;
+}
+function buildAvatar(id, name) {
+  const color = colorOf(id), g = new THREE.Group();
+  const mat = new THREE.MeshStandardMaterial({ color: 0x2f3f33, roughness: 0.65, metalness: 0.25, emissive: color, emissiveIntensity: 0.1 });
+  g.add(new THREE.Mesh(avGeo.body, mat));
+  const head = new THREE.Mesh(avGeo.head, new THREE.MeshStandardMaterial({ color: 0x1b231d, roughness: 0.45, metalness: 0.35 }));
+  head.position.copy(HEAD_OFF); g.add(head);
+  const visor = new THREE.Mesh(avGeo.visor, new THREE.MeshBasicMaterial({ color, toneMapped: false })); visor.position.set(0, 0.7, 0.13); g.add(visor);
+  const plate = new THREE.Mesh(avGeo.plate, new THREE.MeshStandardMaterial({ color: 0x151c17, roughness: 0.5, metalness: 0.4, emissive: color, emissiveIntensity: 0.25 })); plate.position.set(0, 0.12, 0.22); g.add(plate);
+  const gl = glow(color, 1.8, 0.28); gl.position.z = -0.1; g.add(gl);
+  g.add(nameSprite(name, color));
+  g.scale.setScalar(1.25);
+  return { id, g, mat, ph: rnd(0, 6), flash: 0 };
+}
+function clearAvatars() { for (const a of avatars.values()) scene.remove(a.g); avatars.clear(); }
+function updateAvatars(dt) {
+  if (G.mode !== 'pvp' || !G.running || G.over) { if (avatars.size) clearAvatars(); return; }
+  const others = [...roster.values()].filter((r) => r.id !== net.id).sort((a, b) => (a.id < b.id ? -1 : 1));
+  const keep = new Set(), n = others.length;
+  others.forEach((r, k) => {
+    if (r.elim || r.down || !r.dep) return;
+    keep.add(r.id);
+    let a = avatars.get(r.id);
+    if (!a) { a = buildAvatar(r.id, r.name); avatars.set(r.id, a); scene.add(a.g); }
+    const t = G.time, az = G.yaw0 + (n > 1 ? (k * 2 * Math.PI) / n : 0) + 0.45 * Math.sin(t * 0.35 + a.ph);
+    const dist = 7 + 1.4 * Math.sin(t * 0.5 + a.ph * 2);
+    a.g.position.set(Math.sin(az) * dist, -0.35 + 0.12 * Math.sin(t * 1.7 + a.ph), -Math.cos(az) * dist);
+    a.g.lookAt(0, a.g.position.y, 0);
+    a.flash = Math.max(0, a.flash - dt);
+    a.mat.emissiveIntensity = a.flash > 0 ? 0.9 : 0.1;
+  });
+  for (const [id, a] of avatars) if (!keep.has(id)) { scene.remove(a.g); avatars.delete(id); }
+}
+function avatarHit(a, dmg, head, pos) {
+  a.flash = 0.12;
+  burst(pos, head ? 0xff5050 : 0xffe080, head ? 0.5 : 0.3, 1, 0.2);
+  dmgNumber(pos, dmg * (head ? CFG.critMul : 1), head);
+  hitMarker(head); head ? SFX.crit() : SFX.hit();
+  G.score += head ? 20 : 10;
+  sendRel(a.id, { t: 'ph', dmg, head: !!head });
+}
+// send a message to one player (or '*' = everybody else) through the host
+function sendRel(to, m) {
+  if (net.mode === 'client') sendHost({ t: 'rel', to, m });
+  else if (net.mode === 'host') { if (to === '*') bcast({ t: 'rel', to, from: net.id, m }); else sendTo(to, { t: 'rel', to, from: net.id, m }); }
+}
+function pvpKill(by, victim) {
+  const nm = (id) => { const r = roster.get(id); return r ? r.name : 'ALLY'; };
+  addFeed(`<b>${esc(nm(by))}</b> ✕ ${esc(nm(victim))}`, false);
+  if (by === net.id) { G.kills++; G.score += 200; banner(`YOU ELIMINATED ${nm(victim)}`); SFX.kill(); pushMe(); }
 }
 
 /* ------------------------------------------------------------------ */
 /* Lives, respawn, squad                                               */
 /* ------------------------------------------------------------------ */
 const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const row = () => ({ id: net.id, name: G.name, lives: G.lives, elim: G.elim, down: !G.alive && !G.elim, score: G.score, kills: G.kills });
+const row = () => ({ id: net.id, name: G.name, lives: G.lives, elim: G.elim, down: !G.alive && !G.elim, dep: true, score: G.score, kills: G.kills });
 
 function die() {
   G.alive = false; G.firing = false; G.pressed = false; G.reloading = 0; setScope(false);
@@ -986,6 +1071,8 @@ function die() {
   SFX.down(); buzz([200, 80, 300]);
   if (G.lives > 0) { G.respawnT = 3.5; }
   else { G.elim = true; G.respawnT = 0; banner('ELIMINATED'); }
+  if (G.mode === 'pvp' && G.lastHit) { sendRel('*', { t: 'pk', by: G.lastHit, victim: net.id }); pvpKill(G.lastHit, net.id); }
+  G.lastHit = null;
   pushMe();
 }
 
@@ -1014,7 +1101,11 @@ function pushMe() {
 function pushPlayers() { bcast({ t: 'players', list: [...roster.values()] }); updateTeamHud(); }
 function checkAllElim() {
   if (net.mode === 'client' || G.over || !G.running) return;
-  if ([...roster.values()].every((r) => r.elim)) { const list = [...roster.values()]; bcast({ t: 'over', list }); gameOver(list); }
+  const rows = [...roster.values()].filter((r) => r.dep), left = rows.filter((r) => !r.elim);
+  let winner = null;
+  if (G.mode === 'pvp') { if (rows.length < 2 || left.length > 1) return; winner = left.length ? left[0].id : null; }   // last one standing wins
+  else if (!rows.length || left.length) return;
+  bcast({ t: 'over', list: rows, winner }); gameOver(rows, null, winner);
 }
 function netTick(dt) {
   if (net.mode === 'solo') return;
@@ -1041,22 +1132,33 @@ function onNet(m, from) {
   if (!m || typeof m.t !== 'string') return;
   const host = net.mode === 'host';
   switch (m.t) {
-    case 'hello': if (host) { roster.set(from, { id: from, name: String(m.name || 'ALLY').slice(0, 10), lives: LIVES, elim: false, down: false, score: 0, kills: 0 }); pushPlayers(); if (G.running) banner(`${String(m.name || 'ALLY').slice(0, 10)} JOINED`); } break;
-    case 'ready': if (host) sendTo(from, { t: 'snap', wave: G.wave, list: [...roster.values()], drones: drones.map((d) => ({ id: d.id, boss: d.boss, az: d.az, dist: d.dist, tgt: d.tgt, y: d.y, speed: d.speed, ph: d.ph, hp: d.hp, maxhp: d.maxhp })) }); break;
-    case 'me': if (host && roster.has(from)) { roster.set(from, { id: from, name: roster.get(from).name, lives: m.lives | 0, elim: !!m.elim, down: !!m.down, score: m.score | 0, kills: m.kills | 0 }); pushPlayers(); checkAllElim(); } break;
+    case 'hello': if (host) { roster.set(from, { id: from, name: String(m.name || 'ALLY').slice(0, 10), lives: LIVES, elim: false, down: false, dep: false, score: 0, kills: 0 }); sendTo(from, { t: 'cfg', mode: roomMode }); pushPlayers(); if (G.running) banner(`${String(m.name || 'ALLY').slice(0, 10)} JOINED`); } break;
+    case 'ready': if (host) { if (roster.has(from)) { roster.get(from).dep = true; pushPlayers(); } sendTo(from, { t: 'snap', mode: G.mode, wave: G.wave, list: [...roster.values()], drones: drones.map((d) => ({ id: d.id, boss: d.boss, az: d.az, dist: d.dist, tgt: d.tgt, y: d.y, speed: d.speed, ph: d.ph, hp: d.hp, maxhp: d.maxhp })) }); } break;
+    case 'me': if (host && roster.has(from)) { roster.set(from, { id: from, name: roster.get(from).name, lives: m.lives | 0, elim: !!m.elim, down: !!m.down, score: m.score | 0, kills: m.kills | 0, dep: !!roster.get(from).dep }); pushPlayers(); checkAllElim(); } break;
     case 'hit': if (host) { const d = drones.find((x) => x.id === m.id); if (d && m.amt > 0 && m.amt < 500) { d.hp -= m.amt; d.flash = 0.12; if (d.hp <= 0) killDrone(d, m.crit, from); } } break;
     case 'sdown': if (host) { const s = shots.find((x) => x.id === m.id); if (s) shotDown(s, true); bcast({ t: 'sgone', id: m.id }, from); } break;
     case 'sgone': { const s = shots.find((x) => x.id === m.id); if (s) shotDown(s, true); break; }
     case 'players': if (!host) { roster.clear(); for (const r of m.list) roster.set(r.id, r); updateTeamHud(); } break;
-    case 'snap': if (!host && G.running) { G.wave = m.wave; roster.clear(); for (const r of m.list) roster.set(r.id, r); for (const p of m.drones) spawnDrone(p.boss, p); updateTeamHud(); } break;
+    case 'snap': if (!host && G.running) { G.mode = m.mode || 'coop'; G.wave = m.wave; roster.clear(); for (const r of m.list) roster.set(r.id, r); for (const p of m.drones) spawnDrone(p.boss, p); updateTeamHud(); } break;
     case 'spawn': if (!host && G.running) spawnDrone(m.boss, m); break;
     case 'shot': if (!host && G.running) { const d = drones.find((x) => x.id === m.did); if (d && !shots.some((x) => x.id === m.id)) spawnShot(d, m); } break;
     case 'dead': if (!host) { const d = drones.find((x) => x.id === m.id); if (d) killDrone(d, m.crit, m.by); } break;
     case 'sync': if (!host) for (const [id, az, dist, hp] of m.d) { const d = drones.find((x) => x.id === id); if (d) { d.az = az; d.dist = dist; d.hp = hp; } } break;
     case 'wave': if (!host && G.running) { G.wave = m.n; banner(m.boss ? `WAVE ${m.n} — BOSS` : `WAVE ${m.n}`); SFX.wave(); } break;
     case 'clear': if (!host && G.running) waveClear(); break;
-    case 'new': if (!host && $('hud').style.display === 'block') { $('over').style.display = 'none'; resetGame(); } break;
-    case 'over': if (!host && G.running && !G.over) gameOver(m.list); break;
+    case 'cfg': if (!host) G.mode = m.mode === 'pvp' ? 'pvp' : 'coop'; break;
+    case 'new': if (!host && $('hud').style.display === 'block') { G.mode = m.mode === 'pvp' ? 'pvp' : 'coop'; $('over').style.display = 'none'; resetGame(); } break;
+    case 'over': if (!host && G.running && !G.over) gameOver(m.list, null, m.winner); break;
+    case 'rel':
+      if (host) {
+        if (m.to === '*') { bcast({ t: 'rel', to: '*', from, m: m.m }, from); onNet(m.m, from); }
+        else if (m.to === net.id) onNet(m.m, from);
+        else sendTo(m.to, { t: 'rel', to: m.to, from, m: m.m });
+      } else onNet(m.m, m.from);
+      break;
+    case 'pf': { const a = avatars.get(from); if (a && G.running) { tracer(a.g.position, new THREE.Vector3(rnd(-0.5, 0.5), rnd(-0.4, 0.3), rnd(-0.5, 0.5)), 0xff6070); burst(a.g.position.clone().add(new THREE.Vector3(0, 0.2, 0)), 0xffb060, 0.2, 1, 0.1); SFX.dshoot(); } break; }
+    case 'ph': if (G.running && G.mode === 'pvp' && m.dmg > 0 && m.dmg < 400) { G.lastHit = from; const a = avatars.get(from); hurt(m.dmg, a ? a.g.position : null, !!m.head); } break;
+    case 'pk': if (G.running) pvpKill(m.by, m.victim); break;
   }
 }
 net.onMsg = onNet;
@@ -1068,17 +1170,19 @@ net.onLost = (why) => {
   gameOver(null, why === 'host left the room' ? 'The host left the room.' : 'Disconnected: ' + why);
 };
 
-function gameOver(list, note) {
+function gameOver(list, note, winner) {
   if (G.over) return;
   G.over = true; G.alive = false; G.firing = false; SFX.down(); buzz([200, 80, 300]);
   const newBest = G.score > G.best;
   if (newBest) { G.best = G.score; localStorage.setItem('rw_best', String(G.best)); }
   const multi = list && list.length > 1;
-  $('overTitle').textContent = note ? 'DISCONNECTED' : multi ? 'SQUAD DOWN' : 'DOWN';
+  const pvp = G.mode === 'pvp' && multi;
+  $('overTitle').textContent = note ? 'DISCONNECTED' : pvp ? (winner === net.id ? 'VICTORY' : 'DEFEATED') : multi ? 'SQUAD DOWN' : 'DOWN';
+  $('overTitle').style.color = pvp && winner === net.id ? 'var(--acc)' : '';
   let html = note ? esc(note) + '<br>' : '';
-  if (multi) html += '<table id="board">' + list.slice().sort((a, b) => b.score - a.score).map((r) => `<tr class="${r.id === net.id ? 'me' : ''}"><td>${esc(r.name)}</td><td>${r.kills} kills</td><td>${r.score}</td></tr>`).join('') + '</table>';
+  if (multi) html += '<table id="board">' + list.slice().sort((a, b) => (pvp ? b.kills - a.kills : 0) || b.score - a.score).map((r) => `<tr class="${r.id === net.id ? 'me' : ''}"><td>${r.id === winner ? '★ ' : ''}${esc(r.name)}</td><td>${r.kills} kills</td><td>${r.score}</td></tr>`).join('') + '</table>';
   else html += `Score <b>${G.score}</b>${newBest ? ' — NEW BEST!' : ` · Best ${G.best}`}`;
-  html += `<br>Reached wave ${G.wave} · ${G.kills} drones destroyed`;
+  html += pvp ? `<br>${G.kills} eliminations` : `<br>Reached wave ${G.wave} · ${G.kills} drones destroyed`;
   $('overTxt').innerHTML = html;
   const guest = net.mode === 'client';
   $('againBtn').style.display = guest ? 'none' : '';
@@ -1144,6 +1248,7 @@ async function begin(mode) {
   resize();
   showLoadout();
 }
+$('modeBtn').addEventListener('click', () => { roomMode = roomMode === 'coop' ? 'pvp' : 'coop'; $('modeBtn').textContent = roomMode === 'pvp' ? 'MODE: VERSUS' : 'MODE: CO-OP'; });
 $('goBtn').addEventListener('click', () => begin('solo'));
 $('hostBtn').addEventListener('click', () => begin('host'));
 $('joinBtn').addEventListener('click', () => begin('join'));
@@ -1185,10 +1290,10 @@ document.addEventListener('contextmenu', (e) => e.preventDefault());
 
 $('goBtn').disabled = true;
 loadModels().then(() => {
-  for (const id of ['goBtn', 'hostBtn', 'joinBtn']) $(id).disabled = false; $('goBtn').textContent = 'SOLO';
+  for (const id of ['goBtn', 'hostBtn', 'joinBtn', 'modeBtn']) $(id).disabled = false; $('goBtn').textContent = 'SOLO';
   if (failed.length) $('status').textContent = 'Some models failed to load (using simple shapes): ' + failed.join(' | ');
 }).catch((e) => { $('goBtn').disabled = false; $('goBtn').textContent = 'START ANYWAY'; $('status').textContent = 'Asset error: ' + ((e && e.stack) || e); console.error(e); });
 
 window.__audio = { AK, setCtx(c) { ac = c; bus = null; noiseBuf = null; ensureBus(); }, setOff(o) { sfxOff = o; } };
-window.__rw = { net, roster, die, respawn, onNet, G, drones, shots, camera, look, fire, startWave, step, throwGrenade, reload, swapWeapon, setScope, resetGame, getLoadout, curSlot, buildViewmodel, updateViewmodel }; // debug handle
+window.__rw = { avatars, sendRel, avatarHit, net, roster, die, respawn, onNet, G, drones, shots, camera, look, fire, startWave, step, throwGrenade, reload, swapWeapon, setScope, resetGame, getLoadout, curSlot, buildViewmodel, updateViewmodel }; // debug handle
 requestAnimationFrame(loop);
