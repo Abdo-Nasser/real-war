@@ -128,6 +128,11 @@
   #geoBox{display:none;align-items:center;gap:6px;font-size:10px;font-weight:700;letter-spacing:.1em;text-shadow:0 1px 3px #000}
   #dbgBtn{pointer-events:auto;border:1px solid var(--amb);background:rgba(10,16,24,.75);color:var(--amb);font:800 10px var(--font);font-stretch:condensed;letter-spacing:.15em;padding:3px 8px;text-transform:uppercase}#dbgBtn.on{background:rgba(255,176,32,.35)}
   #alignBtn{pointer-events:auto;border:1px solid var(--cy);background:rgba(10,16,24,.75);color:var(--cy);font:800 10px var(--font);font-stretch:condensed;letter-spacing:.15em;padding:3px 8px;text-transform:uppercase}#alignBtn:active{background:rgba(64,224,255,.3)}
+  #roi{position:absolute;left:50%;top:50%;border:2px solid #7dffb0;box-shadow:0 0 0 1px rgba(0,0,0,.6);pointer-events:none}
+  #roiTxt{position:absolute;left:50%;top:calc(50% + 70px);transform:translateX(-50%);font-size:12px;font-weight:800;letter-spacing:.1em;text-shadow:0 1px 3px #000;white-space:nowrap}
+  #visBtn,#myBeacon{pointer-events:auto;border:1px solid var(--acc);background:rgba(10,16,24,.75);color:var(--acc);font:800 10px var(--font);font-stretch:condensed;letter-spacing:.15em;padding:3px 8px;text-transform:uppercase}
+  #team u{display:inline-block;width:8px;height:8px;flex:none;box-shadow:0 0 0 1px rgba(0,0,0,.6)}
+  #geoBox{flex-wrap:wrap;max-width:260px}
   #roomTag.hudm{bottom:auto;top:calc(max(10px,env(safe-area-inset-top)) + 110px);left:max(10px,env(safe-area-inset-left))}
   #board{margin:6px auto;border-collapse:collapse;font-size:15px;letter-spacing:.1em}#board td{padding:3px 14px;text-align:left}#board tr.me{color:var(--acc)}
   kbd{background:#223;border-radius:4px;padding:1px 6px}
@@ -144,10 +149,11 @@
 <div id="hud">
   <div id="cross"><i class="h" style="left:-17px;top:-1px" data-s="-1,0"></i><i class="h" style="left:8px;top:-1px" data-s="1,0"></i><i class="v" style="top:-17px;left:-1px" data-s="0,-1"></i><i class="v" style="top:8px;left:-1px" data-s="0,1"></i><i class="dot"></i></div>
   <div id="hit"></div>
+  <div id="roi" style="display:none"></div><div id="roiTxt"></div>
   <div id="dmgwrap" style="position:absolute;inset:0;opacity:0;transition:opacity .9s"><div id="dmgring" style="position:absolute;left:50%;top:50%;width:0;height:0"><b style="position:absolute;left:-12px;top:-150px;width:0;height:0;border-left:12px solid transparent;border-right:12px solid transparent;border-bottom:28px solid #ff2040;filter:drop-shadow(0 0 8px #f02)"></b></div></div>
   <canvas id="radar" width="208" height="208"></canvas>
   <div id="top"><div id="wave">WAVE 1</div><div id="score">0</div><div id="lives"></div></div>
-  <div id="tw"><div id="team"></div><div id="geoBox"><span id="geo"></span><button id="alignBtn">ALIGN</button><button id="dbgBtn">HITBOX</button></div></div>
+  <div id="tw"><div id="team"></div><div id="geoBox"><span id="geo"></span><button id="alignBtn">ALIGN</button><button id="dbgBtn">DEBUG</button><button id="visBtn">AIM: BEACON</button><button id="myBeacon" style="display:none"></button></div></div>
   <div id="down"></div>
   <div id="feed"></div>
   <div id="banner"></div>
@@ -227,6 +233,19 @@
     document.addEventListener('touchend',function(e){var n=Date.now();if(n-lt<350&&!/^(INPUT|TEXTAREA)$/.test(e.target.tagName))e.preventDefault();lt=n;},o);
     document.addEventListener('touchmove',function(e){if(e.touches.length>1)e.preventDefault();},o);
     document.addEventListener('dblclick',function(e){e.preventDefault();},o);
+  })();
+</script>
+<script>
+  // ?beacon=N : turn this phone/screen into a solid colour beacon for a friend's camera to see
+  (function(){
+    var m=/[?&]beacon=(\d)/.exec(location.search); if(!m) return;
+    var P=[['RED','#ff2030'],['GREEN','#18e040'],['BLUE','#2a6bff'],['YELLOW','#ffd800']], c=P[+m[1]]||P[0];
+    document.addEventListener('DOMContentLoaded',function(){
+      var d=document.createElement('div'); d.style.cssText='position:fixed;inset:0;z-index:999;background:'+c[1]+';display:flex;align-items:center;justify-content:center;color:rgba(0,0,0,.55);font:800 14px sans-serif;letter-spacing:.2em;text-align:center;padding:20px;text-transform:uppercase';
+      d.textContent='BEACON '+c[0]+' - wear it screen outward, max brightness - tap to hide this text';
+      d.addEventListener('click',function(){ d.textContent=''; try{document.documentElement.requestFullscreen&&document.documentElement.requestFullscreen();}catch(e){} try{navigator.wakeLock&&navigator.wakeLock.request('screen');}catch(e){} });
+      document.body.appendChild(d);
+    });
   })();
 </script>
 <script src="vendor/peerjs.min.js"></script>

@@ -294,7 +294,7 @@ const G = {
   score: 0, wave: 0, best: Number(localStorage.getItem('rw_best') || 0),
   toSpawn: 0, spawnT: 0, bossPending: false, interT: 0,
   kills: 0, time: 0,
-  lives: 3, elim: false, respawnT: 0, invuln: 0, over: false, name: 'PLAYER', mode: 'coop', yaw0: 0, lastHit: null,
+  lives: 3, elim: false, respawnT: 0, invuln: 0, over: false, name: 'PLAYER', bc: 0, mode: 'coop', yaw0: 0, lastHit: null,
 };
 const LIVES = 3;
 const roster = new Map();   // peer id -> {id,name,lives,elim,down,score,kills}
@@ -501,6 +501,7 @@ function fireRays(w, skin) {
   const a = sp + (n > 1 ? w.pelletSpread : 0);
   const muzzle = muzzlePos();
   const col = tracerColor(skin);
+  const bt0 = visionOn() ? beaconTarget() : null;   // camera-based hit under the crosshair (Versus)
   for (let i = 0; i < n; i++) {
     const dir = fwd.clone().addScaledVector(rgt, rnd(-a, a)).addScaledVector(upv, rnd(-a, a)).normalize();
     let best = null, bt = 1e9, kind = null;
@@ -513,7 +514,10 @@ function fireRays(w, skin) {
       if (t > 0 && t < bt) { bt = t; best = s; kind = 'shot'; }
     }
     let avHead = false;
-    for (const a of avatars.values()) {
+    if (bt0 && i === 0) {                         // the camera saw this player's beacon where you aimed
+      const a0 = avatars.get(bt0.id), rp0 = a0 ? realPos(roster.get(bt0.id)) : null;
+      best = a0 || { id: bt0.id, flash: 0 }; kind = 'av'; avHead = false; bt = rp0 ? rp0.d : 8;
+    } else if (!visionOn()) for (const a of avatars.values()) {   // GPS-hitbox fallback (no camera / vision turned off)
       const h = avatarHitT(a, dir);
       if (h && h.t < bt) { bt = h.t; best = a; kind = 'av'; avHead = h.head; }
     }
@@ -921,6 +925,7 @@ function loop(now) {
   if (G.running && !portrait) step(dt);
   updateCamera(dt);
   updateCompass();
+  updateRoi(dt);
   updateViewmodel(dt);
   if (shake > 0) { camera.position.set(rnd(-1, 1) * shake * 0.08, rnd(-1, 1) * shake * 0.08, 0); shake = Math.max(0, shake - dt * 1.5); } else camera.position.set(0, 0, 0);
   renderer.clear();
@@ -1037,11 +1042,69 @@ function resetGame() {
   fwd.set(0, 0, -1).applyQuaternion(camera.quaternion); G.yaw0 = Math.atan2(fwd.x, -fwd.z);
   const old = new Map(roster); roster.clear();
   roster.set(net.id, row());
-  if (net.mode === 'host') for (const id of net.conns.keys()) roster.set(id, { id, name: (old.get(id) || {}).name || 'ALLY', lives: LIVES, elim: false, down: false, dep: false, score: 0, kills: 0 });
+  if (net.mode === 'host') for (const id of net.conns.keys()) roster.set(id, { id, name: (old.get(id) || {}).name || 'ALLY', lives: LIVES, elim: false, down: false, dep: false, bc: (old.get(id) || {}).bc ?? freeBeacon(), score: 0, kills: 0 });
   setScope(false); buildViewmodel(); updateWeaponHud();
   banner(G.mode === 'pvp' ? 'VERSUS — LAST ONE STANDING' : 'GET READY'); updateTeamHud();
   if (net.mode === 'host') { bcast({ t: 'new', mode: G.mode }); pushPlayers(); }
   if (net.mode === 'client') sendHost({ t: 'ready' });   // host answers with the drones that are already flying
+}
+
+/* ------------------------------------------------------------------ */
+/* Camera beacon hits: a hit is what the shooter actually SEES          */
+/* ------------------------------------------------------------------ */
+// GPS can't do better than a few metres, so in Versus every player wears a bright coloured beacon (vest, LED, or a spare phone
+// showing ?beacon=N). When you fire, the phone camera looks at the pixels under the crosshair: that colour = that player is hit.
+const BEACONS = [
+  { name: 'RED', hex: '#ff2030', h: 0, tol: 20 },
+  { name: 'GREEN', hex: '#18e040', h: 125, tol: 30 },
+  { name: 'BLUE', hex: '#2a6bff', h: 225, tol: 25 },
+  { name: 'YELLOW', hex: '#ffd800', h: 52, tol: 16 },
+];
+const vis = { camOk: false, on: localStorage.getItem('rw_vision') !== '0', min: Number(localStorage.getItem('rw_vismin') || 0.004), sat: 0.55, val: 0.45, last: null, lastT: 0 };
+const bcv = document.createElement('canvas'); bcv.width = bcv.height = 64;
+const bctx = bcv.getContext('2d', { willReadFrequently: true });
+const visionOn = () => G.mode === 'pvp' && vis.camOk && vis.on;
+const roiPx = () => Math.round(window.innerHeight * (G.scopeOverlay ? 0.1 : G.scoped ? 0.12 : 0.15));   // search box around the crosshair, in screen px
+// -> fraction (0..1) of the search box showing each beacon colour, or null when there is no camera frame
+function scanBeacons() {
+  const v = $('cam');
+  if (!v || !v.videoWidth || v.readyState < 2) return null;
+  const vw = v.videoWidth, vh = v.videoHeight;
+  const sc = Math.max(window.innerWidth / vw, window.innerHeight / vh) * (zoom || 1);   // screen px per video px (object-fit: cover + ADS zoom)
+  const side = Math.max(16, Math.min(vh, vw, roiPx() / sc));
+  try { bctx.drawImage(v, (vw - side) / 2, (vh - side) / 2, side, side, 0, 0, 64, 64); } catch (_) { return null; }
+  const d = bctx.getImageData(0, 0, 64, 64).data, cnt = [0, 0, 0, 0];
+  for (let i = 0; i < d.length; i += 4) {
+    const r = d[i], g = d[i + 1], b = d[i + 2], mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    if (mx < vis.val * 255 || mx - mn < vis.sat * mx) continue;       // not bright + saturated
+    const dl = mx - mn;
+    let h = mx === r ? ((g - b) / dl) % 6 : mx === g ? (b - r) / dl + 2 : (r - g) / dl + 4;
+    h = (h * 60 + 360) % 360;
+    for (let k = 0; k < 4; k++) { let dh = Math.abs(h - BEACONS[k].h); if (dh > 180) dh = 360 - dh; if (dh <= BEACONS[k].tol) { cnt[k]++; break; } }
+  }
+  return cnt.map((c) => c / 4096);
+}
+// which opponent (if any) is under the crosshair right now
+function beaconTarget() {
+  const f = scanBeacons(); if (!f) return null;
+  let best = null;
+  for (const r of roster.values()) {
+    if (r.id === net.id || r.elim || r.down || !r.dep || r.bc == null) continue;
+    if (f[r.bc] >= vis.min && (!best || f[r.bc] > best.f)) best = { id: r.id, f: f[r.bc] };
+  }
+  return best;
+}
+function updateRoi(dt) {
+  const roi = $('roi');
+  if (!dbgOn || !visionOn()) { roi.style.display = 'none'; return; }
+  const px = roiPx(); roi.style.display = 'block'; roi.style.width = roi.style.height = px + 'px'; roi.style.margin = `${-px / 2}px 0 0 ${-px / 2}px`;
+  vis.lastT -= dt;
+  if (vis.lastT <= 0) {
+    vis.lastT = 0.15; const f = scanBeacons(); vis.last = f;
+    const hit = f && beaconTarget();
+    roi.style.borderColor = hit ? '#ff4655' : '#7dffb0';
+    $('roiTxt').innerHTML = f ? f.map((v, k) => `<span style="color:${BEACONS[k].hex}">${(v * 100).toFixed(1)}</span>`).join(' · ') + (hit ? ' · HIT' : '') : 'no camera frame';
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1152,7 +1215,8 @@ function updateAvatars(dt) {
       dist = 7 + 1.4 * Math.sin(t * 0.5 + a.ph * 2); a.az = null; a.real = false;
     }
     a.g.position.set(Math.sin(az) * dist, y, -Math.cos(az) * dist);
-    a.bodyGrp.visible = !a.real;                       // a real person is already visible through the camera: the hitbox itself is invisible
+    a.bodyGrp.visible = !a.real && !visionOn();         // a real person is already visible through the camera: the hitbox itself is invisible
+    a.tag.visible = !visionOn() || dbgOn;
     a.g.scale.setScalar(a.real ? 1 : 1.25);
     a.tag.position.y = a.real ? 1.25 : 1.15;
     updateDebug(a, r);
@@ -1215,7 +1279,7 @@ function pvpKill(by, victim) {
 /* Lives, respawn, squad                                               */
 /* ------------------------------------------------------------------ */
 const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const row = () => ({ id: net.id, name: G.name, lives: G.lives, elim: G.elim, down: !G.alive && !G.elim, dep: true, score: G.score, kills: G.kills, lat: geo.fix ? +geo.fix.lat.toFixed(6) : null, lon: geo.fix ? +geo.fix.lon.toFixed(6) : null, acc: geo.fix ? Math.round(geo.fix.acc || 0) : null, alt: geo.fix && typeof geo.fix.alt === 'number' ? +geo.fix.alt.toFixed(1) : null, aacc: geo.fix && typeof geo.fix.aacc === 'number' ? Math.round(geo.fix.aacc) : null });
+const row = () => ({ id: net.id, name: G.name, lives: G.lives, elim: G.elim, down: !G.alive && !G.elim, dep: true, bc: G.bc, score: G.score, kills: G.kills, lat: geo.fix ? +geo.fix.lat.toFixed(6) : null, lon: geo.fix ? +geo.fix.lon.toFixed(6) : null, acc: geo.fix ? Math.round(geo.fix.acc || 0) : null, alt: geo.fix && typeof geo.fix.alt === 'number' ? +geo.fix.alt.toFixed(1) : null, aacc: geo.fix && typeof geo.fix.aacc === 'number' ? Math.round(geo.fix.aacc) : null });
 
 function die() {
   G.alive = false; G.firing = false; G.pressed = false; G.reloading = 0; setScope(false);
@@ -1237,6 +1301,7 @@ function respawn() {
   updateWeaponHud(); pushMe();
 }
 
+function freeBeacon() { const used = new Set([...roster.values()].map((r) => r.bc)); for (let k = 0; k < BEACONS.length; k++) if (!used.has(k)) return k; return 0; }
 function pickTarget() {
   const ok = [...roster.values()].filter((r) => !r.elim && !r.down);
   return ok.length ? ok[Math.floor(Math.random() * ok.length)].id : null;
@@ -1273,8 +1338,10 @@ function updateTeamHud() {
   $('lives').innerHTML = pips(G.lives);
   const tm = $('team');
   if (net.mode === 'solo' || roster.size < 1) { tm.innerHTML = ''; } else {
-    tm.innerHTML = [...roster.values()].map((r) => `<div class="${r.elim ? 'x' : r.down ? 'd' : ''}${r.id === net.id ? ' me' : ''}"><span>${esc(r.name)}</span><em>${pips(r.lives)}</em><b>${r.elim ? 'OUT' : r.score}</b></div>`).join('');
+    tm.innerHTML = [...roster.values()].map((r) => `<div class="${r.elim ? 'x' : r.down ? 'd' : ''}${r.id === net.id ? ' me' : ''}"><u style="background:${BEACONS[r.bc | 0].hex}"></u><span>${esc(r.name)}</span><em>${pips(r.lives)}</em><b>${r.elim ? 'OUT' : r.score}</b></div>`).join('');
   }
+  const mb = $('myBeacon');
+  if (net.mode !== 'solo' && G.mode === 'pvp') { mb.style.display = ''; mb.textContent = 'MY BEACON: ' + BEACONS[G.bc | 0].name; mb.style.color = BEACONS[G.bc | 0].hex; mb.style.borderColor = BEACONS[G.bc | 0].hex; } else mb.style.display = 'none';
   const gl = $('geo');
   if (net.mode === 'solo') $('geoBox').style.display = 'none';
   else {
@@ -1293,14 +1360,14 @@ function onNet(m, from) {
   if (!m || typeof m.t !== 'string') return;
   const host = net.mode === 'host';
   switch (m.t) {
-    case 'hello': if (host) { roster.set(from, { id: from, name: String(m.name || 'ALLY').slice(0, 10), lives: LIVES, elim: false, down: false, dep: false, score: 0, kills: 0 }); sendTo(from, { t: 'cfg', mode: roomMode }); pushPlayers(); if (G.running) banner(`${String(m.name || 'ALLY').slice(0, 10)} JOINED`); } break;
+    case 'hello': if (host) { roster.set(from, { id: from, name: String(m.name || 'ALLY').slice(0, 10), lives: LIVES, elim: false, down: false, dep: false, bc: freeBeacon(), score: 0, kills: 0 }); sendTo(from, { t: 'cfg', mode: roomMode }); pushPlayers(); if (G.running) banner(`${String(m.name || 'ALLY').slice(0, 10)} JOINED`); } break;
     case 'ready': if (host) { if (roster.has(from)) { roster.get(from).dep = true; pushPlayers(); } sendTo(from, { t: 'snap', mode: G.mode, wave: G.wave, list: [...roster.values()], drones: drones.map((d) => ({ id: d.id, boss: d.boss, az: d.az, dist: d.dist, tgt: d.tgt, y: d.y, speed: d.speed, ph: d.ph, hp: d.hp, maxhp: d.maxhp })) }); } break;
-    case 'me': if (host && roster.has(from)) { roster.set(from, { id: from, name: roster.get(from).name, lives: m.lives | 0, elim: !!m.elim, down: !!m.down, score: m.score | 0, kills: m.kills | 0, dep: !!roster.get(from).dep, ...(roster.get(from).gt && Date.now() - roster.get(from).gt < 2500 ? { lat: roster.get(from).lat, lon: roster.get(from).lon, acc: roster.get(from).acc, alt: roster.get(from).alt, aacc: roster.get(from).aacc, gt: roster.get(from).gt } : { lat: typeof m.lat === 'number' ? m.lat : null, lon: typeof m.lon === 'number' ? m.lon : null, acc: m.acc | 0, alt: typeof m.alt === 'number' ? m.alt : null, aacc: typeof m.aacc === 'number' ? m.aacc : null }) }); pushPlayers(); checkAllElim(); } break;
+    case 'me': if (host && roster.has(from)) { roster.set(from, { id: from, name: roster.get(from).name, lives: m.lives | 0, elim: !!m.elim, down: !!m.down, score: m.score | 0, kills: m.kills | 0, dep: !!roster.get(from).dep, bc: roster.get(from).bc, ...(roster.get(from).gt && Date.now() - roster.get(from).gt < 2500 ? { lat: roster.get(from).lat, lon: roster.get(from).lon, acc: roster.get(from).acc, alt: roster.get(from).alt, aacc: roster.get(from).aacc, gt: roster.get(from).gt } : { lat: typeof m.lat === 'number' ? m.lat : null, lon: typeof m.lon === 'number' ? m.lon : null, acc: m.acc | 0, alt: typeof m.alt === 'number' ? m.alt : null, aacc: typeof m.aacc === 'number' ? m.aacc : null }) }); pushPlayers(); checkAllElim(); } break;
     case 'hit': if (host) { const d = drones.find((x) => x.id === m.id); if (d && m.amt > 0 && m.amt < 500) { d.hp -= m.amt; d.flash = 0.12; if (d.hp <= 0) killDrone(d, m.crit, from); } } break;
     case 'sdown': if (host) { const s = shots.find((x) => x.id === m.id); if (s) shotDown(s, true); bcast({ t: 'sgone', id: m.id }, from); } break;
     case 'sgone': { const s = shots.find((x) => x.id === m.id); if (s) shotDown(s, true); break; }
-    case 'players': if (!host) { const old = new Map(roster); roster.clear(); for (const r of m.list) { const o = old.get(r.id); if (o && o.gt && Date.now() - o.gt < 2500 && r.id !== net.id) { r.lat = o.lat; r.lon = o.lon; r.acc = o.acc; r.alt = o.alt; r.aacc = o.aacc; r.gt = o.gt; } roster.set(r.id, r); } updateTeamHud(); } break;
-    case 'snap': if (!host && G.running) { G.mode = m.mode || 'coop'; G.wave = m.wave; roster.clear(); for (const r of m.list) roster.set(r.id, r); for (const p of m.drones) spawnDrone(p.boss, p); updateTeamHud(); } break;
+    case 'players': if (!host) { const old = new Map(roster); roster.clear(); for (const r of m.list) { if (r.id === net.id && r.bc != null) G.bc = r.bc; const o = old.get(r.id); if (o && o.gt && Date.now() - o.gt < 2500 && r.id !== net.id) { r.lat = o.lat; r.lon = o.lon; r.acc = o.acc; r.alt = o.alt; r.aacc = o.aacc; r.gt = o.gt; } roster.set(r.id, r); } updateTeamHud(); } break;
+    case 'snap': if (!host && G.running) { G.mode = m.mode || 'coop'; G.wave = m.wave; roster.clear(); for (const r of m.list) { if (r.id === net.id && r.bc != null) G.bc = r.bc; roster.set(r.id, r); } for (const p of m.drones) spawnDrone(p.boss, p); updateTeamHud(); } break;
     case 'spawn': if (!host && G.running) spawnDrone(m.boss, m); break;
     case 'shot': if (!host && G.running) { const d = drones.find((x) => x.id === m.did); if (d && !shots.some((x) => x.id === m.id)) spawnShot(d, m); } break;
     case 'dead': if (!host) { const d = drones.find((x) => x.id === m.id); if (d) killDrone(d, m.crit, m.by); } break;
@@ -1391,6 +1458,7 @@ async function begin(mode) {
     try { await within(screen.orientation && screen.orientation.lock ? screen.orientation.lock('landscape') : null, 1500, null); } catch (_) {}
     try { navigator.wakeLock && navigator.wakeLock.request('screen').catch(() => {}); } catch (_) {}
     await new Promise((r) => setTimeout(r, 400)); // let first deviceorientation event land
+    vis.camOk = cam === 'ok';
     sensors = `camera: ${cam} · gyro: ${look.gyro ? 'ok' : motion ? 'none (drag to look)' : 'denied'}`;
   }
   if (mode !== 'solo') {
@@ -1416,6 +1484,15 @@ $('alignBtn').addEventListener('click', alignTo);
 const setDbg = (v) => { dbgOn = v; localStorage.setItem('rw_dbg', v ? '1' : '0'); $('dbgBtn').classList.toggle('on', v); banner(v ? 'HITBOX DEBUG ON' : 'HITBOX DEBUG OFF'); };
 $('dbgBtn').classList.toggle('on', dbgOn);
 $('dbgBtn').addEventListener('click', () => setDbg(!dbgOn));
+const setVis = (v) => { vis.on = v; localStorage.setItem('rw_vision', v ? '1' : '0'); $('visBtn').textContent = v ? 'AIM: BEACON' : 'AIM: GPS'; updateTeamHud(); banner(v ? 'CAMERA BEACON HITS' : 'GPS HITBOX HITS'); };
+$('visBtn').textContent = vis.on ? 'AIM: BEACON' : 'AIM: GPS';
+$('visBtn').addEventListener('click', () => setVis(!vis.on));
+// share the link a spare phone/screen opens to act as my coloured beacon
+$('myBeacon').addEventListener('click', async () => {
+  const url = location.origin + location.pathname + '?beacon=' + (G.bc | 0);
+  try { if (navigator.share) { await navigator.share({ title: 'Real War beacon', text: 'Open on a spare phone and wear it facing out', url }); return; } } catch (_) {}
+  try { await navigator.clipboard.writeText(url); banner('BEACON LINK COPIED'); } catch (_) { $('myBeacon').textContent = url; }
+});
 $('goBtn').addEventListener('click', () => begin('solo'));
 $('hostBtn').addEventListener('click', () => begin('host'));
 $('joinBtn').addEventListener('click', () => begin('join'));
@@ -1463,5 +1540,5 @@ loadModels().then(() => {
 }).catch((e) => { $('goBtn').disabled = false; $('goBtn').textContent = 'START ANYWAY'; $('status').textContent = 'Asset error: ' + ((e && e.stack) || e); console.error(e); });
 
 window.__audio = { AK, setCtx(c) { ac = c; bus = null; noiseBuf = null; ensureBus(); }, setOff(o) { sfxOff = o; } };
-window.__rw = { setDbg, avatarHitT, geo, realPos, alignTo, avatars, sendRel, avatarHit, net, roster, die, respawn, onNet, G, drones, shots, camera, look, fire, startWave, step, throwGrenade, reload, swapWeapon, setScope, resetGame, getLoadout, curSlot, buildViewmodel, updateViewmodel }; // debug handle
+window.__rw = { vis, BEACONS, scanBeacons, beaconTarget, setDbg, avatarHitT, geo, realPos, alignTo, avatars, sendRel, avatarHit, net, roster, die, respawn, onNet, G, drones, shots, camera, look, fire, startWave, step, throwGrenade, reload, swapWeapon, setScope, resetGame, getLoadout, curSlot, buildViewmodel, updateViewmodel }; // debug handle
 requestAnimationFrame(loop);
