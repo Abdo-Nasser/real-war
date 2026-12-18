@@ -40,3 +40,5 @@ In rooms, each phone shares its GPS position with the room. Opponents (Versus) a
 > Drones now appear **only in TRAINING** (solo button, or MODE: TRAINING in a room). CREATE ROOM defaults to VERSUS.
 
 > With a GPS + compass fix, opponents have **no visible body**: a human-sized invisible hitbox (head sphere + body capsule, feet to head at ~1.5 m eye height) is placed at their real position; you shoot the real person you see through the camera. Without a fix the virtual soldier is shown instead. GPS fixes are shared instantly (not once a second).
+
+> **HITBOX debug** (button under the squad panel, or key `H`): draws the real hitboxes as wireframes in 3D — body capsule (green), head (red), X/Y/Z axes, an orange ground ring showing the combined GPS error, and a label with distance, GPS error and height difference. Height difference (3rd axis) is only used when both phones report a GPS altitude with ≤6 m accuracy; otherwise both are assumed at the same level.

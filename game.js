@@ -117,8 +117,8 @@ function startGeo() {
     const c = p.coords, f = geo.fix;
     // light smoothing against GPS jitter
     const prev = geo.fix;
-    geo.fix = f && Date.now() - f.t < 5000 ? { lat: f.lat + (c.latitude - f.lat) * 0.5, lon: f.lon + (c.longitude - f.lon) * 0.5, acc: c.accuracy, t: Date.now() } : { lat: c.latitude, lon: c.longitude, acc: c.accuracy, t: Date.now() };
-    if (net.mode !== 'solo' && G.running) sendRel('*', { t: 'g', lat: +geo.fix.lat.toFixed(7), lon: +geo.fix.lon.toFixed(7), acc: Math.round(c.accuracy || 0) });   // share every fix right away
+    geo.fix = f && Date.now() - f.t < 5000 ? { lat: f.lat + (c.latitude - f.lat) * 0.5, lon: f.lon + (c.longitude - f.lon) * 0.5, acc: c.accuracy, alt: c.altitude, aacc: c.altitudeAccuracy, t: Date.now() } : { lat: c.latitude, lon: c.longitude, acc: c.accuracy, alt: c.altitude, aacc: c.altitudeAccuracy, t: Date.now() };
+    if (net.mode !== 'solo' && G.running) sendRel('*', { t: 'g', lat: +geo.fix.lat.toFixed(7), lon: +geo.fix.lon.toFixed(7), acc: Math.round(c.accuracy || 0), alt: typeof c.altitude === 'number' ? +c.altitude.toFixed(1) : null, aacc: typeof c.altitudeAccuracy === 'number' ? Math.round(c.altitudeAccuracy) : null });   // share every fix right away
   }, () => { geo.denied = true; }, { enableHighAccuracy: true, maximumAge: 1000, timeout: 20000 });
 }
 function updateCompass() {
@@ -140,7 +140,10 @@ function realPos(r) {
   if (!geo.fix || geo.src === 'none' || r.lat == null || r.lon == null) return null;
   const e = (r.lon - geo.fix.lon) * RAD * 6371000 * Math.cos(geo.fix.lat * RAD), n = (r.lat - geo.fix.lat) * RAD * 6371000;
   const d = Math.hypot(e, n);
-  return { az: Math.atan2(e, n) - geo.off, dist: Math.min(80, Math.max(2.5, d)), d };
+  // 3rd axis: height difference, only trusted when BOTH phones report a decent GPS altitude (it is usually 10-30 m off, so it is rarely used)
+  let dy = 0;
+  if (typeof geo.fix.alt === 'number' && typeof r.alt === 'number' && geo.fix.aacc > 0 && geo.fix.aacc <= 6 && r.aacc > 0 && r.aacc <= 6) dy = Math.max(-15, Math.min(15, r.alt - geo.fix.alt));
+  return { az: Math.atan2(e, n) - geo.off, dist: Math.min(80, Math.max(2.5, d)), d, dy };
 }
 // manual fix: point the crosshair at a friend and tap ALIGN -> their GPS bearing becomes "where I'm looking"
 function alignTo() {
@@ -1071,7 +1074,62 @@ function buildAvatar(id, name) {
   g.scale.setScalar(1.25);
   return { id, g, mat, bodyGrp, tag, ph: rnd(0, 6), flash: 0, real: false };
 }
-function clearAvatars() { for (const a of avatars.values()) scene.remove(a.g); avatars.clear(); }
+/* ---- debug: draw the real hitboxes (wireframe) in 3D with axes, ground GPS-error ring and a distance label ---- */
+let dbgOn = localStorage.getItem('rw_dbg') === '1';
+const dbgMat = (c) => new THREE.LineBasicMaterial({ color: c, transparent: true, opacity: 0.9, depthTest: false, toneMapped: false });
+const dbgGeo = {
+  cap: new THREE.WireframeGeometry(new THREE.CapsuleGeometry(0.27, 1.23 - 0.0, 5, 14)),   // real body: radius .27, centres 1.23 apart
+  head: new THREE.WireframeGeometry(new THREE.SphereGeometry(0.14, 12, 8)),
+  vHead: new THREE.WireframeGeometry(new THREE.SphereGeometry(0.2, 12, 8)),
+  vBody: new THREE.WireframeGeometry(new THREE.SphereGeometry(0.5, 16, 10)),
+};
+function dbgLine(points, color) { const g = new THREE.BufferGeometry().setFromPoints(points); const l = new THREE.Line(g, dbgMat(color)); l.renderOrder = 999; return l; }
+function buildDebug(a) {
+  const d = new THREE.Group(); d.renderOrder = 999;
+  const mk = (geo, col, y) => { const m = new THREE.LineSegments(geo, dbgMat(col)); m.position.y = y; m.renderOrder = 999; return m; };
+  const real = new THREE.Group();
+  real.add(mk(dbgGeo.cap, 0x7dffb0, -0.035));                 // body: centre between -0.65 and +0.58
+  real.add(mk(dbgGeo.head, 0xff4655, 0.8));                    // head
+  const virt = new THREE.Group();
+  virt.add(mk(dbgGeo.vBody, 0x7dffb0, BODY_OFF.y)); virt.add(mk(dbgGeo.vHead, 0xff4655, HEAD_OFF.y));
+  d.add(real, virt);
+  // world-aligned helpers live in the scene (the soldier group turns to face you)
+  const w = new THREE.Group(); w.renderOrder = 999;
+  const L = 0.7;
+  w.add(dbgLine([new THREE.Vector3(-L, 0, 0), new THREE.Vector3(L, 0, 0)], 0xff5050));   // X (red)
+  w.add(dbgLine([new THREE.Vector3(0, -L, 0), new THREE.Vector3(0, L, 0)], 0x50ff80));   // Y (green)
+  w.add(dbgLine([new THREE.Vector3(0, 0, -L), new THREE.Vector3(0, 0, L)], 0x5090ff));   // Z (blue)
+  const ring = []; for (let i = 0; i <= 48; i++) ring.push(new THREE.Vector3(Math.cos(i / 48 * 6.2832), 0, Math.sin(i / 48 * 6.2832)));
+  const err = dbgLine(ring, 0xffb020); w.add(err);                                       // GPS uncertainty on the ground
+  const drop = dbgLine([new THREE.Vector3(), new THREE.Vector3(0, -1, 0)], 0x888888); w.add(drop);
+  const cv = document.createElement('canvas'); cv.width = 384; cv.height = 96;
+  const tex2 = new THREE.CanvasTexture(cv);
+  const lab = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex2, transparent: true, depthTest: false, depthWrite: false, toneMapped: false }));
+  lab.scale.set(1.9, 0.475, 1); lab.renderOrder = 1000; w.add(lab);
+  a.dbg = { d, real, virt, w, err, drop, lab, cv, tex: tex2, txt: '' };
+  a.g.add(d); scene.add(w);
+}
+function updateDebug(a, r) {
+  if (!dbgOn) { if (a.dbg) { a.dbg.d.visible = false; a.dbg.w.visible = false; } return; }
+  if (!a.dbg) buildDebug(a);
+  const D = a.dbg; D.d.visible = D.w.visible = true;
+  D.real.visible = a.real; D.virt.visible = !a.real;
+  const p = a.g.position;
+  const cy = a.real ? p.y + 0.1 : p.y + BODY_OFF.y * a.g.scale.x;
+  D.w.position.set(p.x, cy, p.z);
+  const acc = Math.min(40, Math.max(0.5, ((geo.fix && geo.fix.acc) || 0) + ((r && r.acc) || 0)));
+  D.err.visible = D.drop.visible = a.real;
+  D.err.scale.set(acc, 1, acc); D.err.position.y = -0.9;   // ground level (eye height 1.5 m)
+  D.drop.scale.y = 0.9;
+  const dist = Math.hypot(p.x, p.y, p.z), txt = a.real ? `${dist.toFixed(1)} m · GPS ±${Math.round(acc)} m${a.dy ? ' · Δh ' + a.dy.toFixed(1) : ''}` : 'VIRTUAL ' + dist.toFixed(1) + ' m';
+  if (txt !== D.txt) {
+    D.txt = txt; const c = D.cv.getContext('2d'); c.clearRect(0, 0, 384, 96);
+    c.font = '800 34px sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle'; c.lineWidth = 6; c.strokeStyle = '#000'; c.strokeText(txt, 192, 48); c.fillStyle = '#7dffb0'; c.fillText(txt, 192, 48);
+    D.tex.needsUpdate = true;
+  }
+  const ls = Math.min(8, Math.max(1.6, dist * 0.22)); D.lab.scale.set(ls, ls / 4, 1); D.lab.position.set(0, 0.9 + ls * 0.12, 0);   // roughly constant size on screen
+}
+function clearAvatars() { for (const a of avatars.values()) { scene.remove(a.g); if (a.dbg) scene.remove(a.dbg.w); } avatars.clear(); }
 function updateAvatars(dt) {
   if (G.mode !== 'pvp' || !G.running || G.over) { if (avatars.size) clearAvatars(); return; }
   const others = [...roster.values()].filter((r) => r.id !== net.id).sort((a, b) => (a.id < b.id ? -1 : 1));
@@ -1087,7 +1145,8 @@ function updateAvatars(dt) {
       if (a.az == null) { a.az = rp.az; a.dist = rp.dist; }
       let da = rp.az - a.az; da = Math.atan2(Math.sin(da), Math.cos(da));
       a.az += da * Math.min(1, dt * 5); a.dist += (rp.dist - a.dist) * Math.min(1, dt * 5);
-      az = a.az; dist = a.dist; y = -0.7; a.real = true;
+      a.dy = (a.dy == null ? rp.dy : a.dy + (rp.dy - a.dy) * Math.min(1, dt * 2));
+      az = a.az; dist = a.dist; y = -0.7 + a.dy; a.real = true;
     } else {    // no fix: virtual layout in front of / around you
       az = G.yaw0 + (n > 1 ? (k * 2 * Math.PI) / n : 0) + 0.45 * Math.sin(t * 0.35 + a.ph);
       dist = 7 + 1.4 * Math.sin(t * 0.5 + a.ph * 2); a.az = null; a.real = false;
@@ -1096,11 +1155,12 @@ function updateAvatars(dt) {
     a.bodyGrp.visible = !a.real;                       // a real person is already visible through the camera: the hitbox itself is invisible
     a.g.scale.setScalar(a.real ? 1 : 1.25);
     a.tag.position.y = a.real ? 1.25 : 1.15;
+    updateDebug(a, r);
     a.g.lookAt(0, a.g.position.y, 0);
     a.flash = Math.max(0, a.flash - dt);
     a.mat.emissiveIntensity = a.flash > 0 ? 0.9 : 0.1;
   });
-  for (const [id, a] of avatars) if (!keep.has(id)) { scene.remove(a.g); avatars.delete(id); }
+  for (const [id, a] of avatars) if (!keep.has(id)) { scene.remove(a.g); if (a.dbg) scene.remove(a.dbg.w); avatars.delete(id); }
 }
 // ray (from the camera at the origin) vs vertical capsule p0..p1 radius r -> distance or -1
 const _w = new THREE.Vector3(), _v = new THREE.Vector3(), _q2 = new THREE.Vector3();
@@ -1118,11 +1178,11 @@ function rayCapsule(dir, p0, p1, r) {
 const P0 = new THREE.Vector3(), P1 = new THREE.Vector3();
 function avatarHitT(a, dir) {
   const p = a.g.position;
-  if (a.real) {
+  if (a.real) {   // p.y = body centre; head centre is 0.8 above it, the body capsule runs -0.65..+0.58 around it
     let bt = -1, head = false;
-    const th = raySphere(dir, P0.set(p.x, 0.1, p.z), 0.14);
+    const th = raySphere(dir, P0.set(p.x, p.y + 0.8, p.z), 0.14);
     if (th > 0) { bt = th; head = true; }
-    const tb = rayCapsule(dir, P0.set(p.x, -1.35, p.z), P1.set(p.x, -0.12, p.z), 0.27);
+    const tb = rayCapsule(dir, P0.set(p.x, p.y - 0.65, p.z), P1.set(p.x, p.y + 0.58, p.z), 0.27);
     if (tb > 0 && (bt < 0 || tb < bt)) { bt = tb; head = false; }
     return bt > 0 ? { t: bt, head } : null;
   }
@@ -1155,7 +1215,7 @@ function pvpKill(by, victim) {
 /* Lives, respawn, squad                                               */
 /* ------------------------------------------------------------------ */
 const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const row = () => ({ id: net.id, name: G.name, lives: G.lives, elim: G.elim, down: !G.alive && !G.elim, dep: true, score: G.score, kills: G.kills, lat: geo.fix ? +geo.fix.lat.toFixed(6) : null, lon: geo.fix ? +geo.fix.lon.toFixed(6) : null, acc: geo.fix ? Math.round(geo.fix.accuracy || geo.fix.acc || 0) : null });
+const row = () => ({ id: net.id, name: G.name, lives: G.lives, elim: G.elim, down: !G.alive && !G.elim, dep: true, score: G.score, kills: G.kills, lat: geo.fix ? +geo.fix.lat.toFixed(6) : null, lon: geo.fix ? +geo.fix.lon.toFixed(6) : null, acc: geo.fix ? Math.round(geo.fix.acc || 0) : null, alt: geo.fix && typeof geo.fix.alt === 'number' ? +geo.fix.alt.toFixed(1) : null, aacc: geo.fix && typeof geo.fix.aacc === 'number' ? Math.round(geo.fix.aacc) : null });
 
 function die() {
   G.alive = false; G.firing = false; G.pressed = false; G.reloading = 0; setScope(false);
@@ -1235,11 +1295,11 @@ function onNet(m, from) {
   switch (m.t) {
     case 'hello': if (host) { roster.set(from, { id: from, name: String(m.name || 'ALLY').slice(0, 10), lives: LIVES, elim: false, down: false, dep: false, score: 0, kills: 0 }); sendTo(from, { t: 'cfg', mode: roomMode }); pushPlayers(); if (G.running) banner(`${String(m.name || 'ALLY').slice(0, 10)} JOINED`); } break;
     case 'ready': if (host) { if (roster.has(from)) { roster.get(from).dep = true; pushPlayers(); } sendTo(from, { t: 'snap', mode: G.mode, wave: G.wave, list: [...roster.values()], drones: drones.map((d) => ({ id: d.id, boss: d.boss, az: d.az, dist: d.dist, tgt: d.tgt, y: d.y, speed: d.speed, ph: d.ph, hp: d.hp, maxhp: d.maxhp })) }); } break;
-    case 'me': if (host && roster.has(from)) { roster.set(from, { id: from, name: roster.get(from).name, lives: m.lives | 0, elim: !!m.elim, down: !!m.down, score: m.score | 0, kills: m.kills | 0, dep: !!roster.get(from).dep, ...(roster.get(from).gt && Date.now() - roster.get(from).gt < 2500 ? { lat: roster.get(from).lat, lon: roster.get(from).lon, acc: roster.get(from).acc, gt: roster.get(from).gt } : { lat: typeof m.lat === 'number' ? m.lat : null, lon: typeof m.lon === 'number' ? m.lon : null, acc: m.acc | 0 }) }); pushPlayers(); checkAllElim(); } break;
+    case 'me': if (host && roster.has(from)) { roster.set(from, { id: from, name: roster.get(from).name, lives: m.lives | 0, elim: !!m.elim, down: !!m.down, score: m.score | 0, kills: m.kills | 0, dep: !!roster.get(from).dep, ...(roster.get(from).gt && Date.now() - roster.get(from).gt < 2500 ? { lat: roster.get(from).lat, lon: roster.get(from).lon, acc: roster.get(from).acc, alt: roster.get(from).alt, aacc: roster.get(from).aacc, gt: roster.get(from).gt } : { lat: typeof m.lat === 'number' ? m.lat : null, lon: typeof m.lon === 'number' ? m.lon : null, acc: m.acc | 0, alt: typeof m.alt === 'number' ? m.alt : null, aacc: typeof m.aacc === 'number' ? m.aacc : null }) }); pushPlayers(); checkAllElim(); } break;
     case 'hit': if (host) { const d = drones.find((x) => x.id === m.id); if (d && m.amt > 0 && m.amt < 500) { d.hp -= m.amt; d.flash = 0.12; if (d.hp <= 0) killDrone(d, m.crit, from); } } break;
     case 'sdown': if (host) { const s = shots.find((x) => x.id === m.id); if (s) shotDown(s, true); bcast({ t: 'sgone', id: m.id }, from); } break;
     case 'sgone': { const s = shots.find((x) => x.id === m.id); if (s) shotDown(s, true); break; }
-    case 'players': if (!host) { const old = new Map(roster); roster.clear(); for (const r of m.list) { const o = old.get(r.id); if (o && o.gt && Date.now() - o.gt < 2500 && r.id !== net.id) { r.lat = o.lat; r.lon = o.lon; r.acc = o.acc; r.gt = o.gt; } roster.set(r.id, r); } updateTeamHud(); } break;
+    case 'players': if (!host) { const old = new Map(roster); roster.clear(); for (const r of m.list) { const o = old.get(r.id); if (o && o.gt && Date.now() - o.gt < 2500 && r.id !== net.id) { r.lat = o.lat; r.lon = o.lon; r.acc = o.acc; r.alt = o.alt; r.aacc = o.aacc; r.gt = o.gt; } roster.set(r.id, r); } updateTeamHud(); } break;
     case 'snap': if (!host && G.running) { G.mode = m.mode || 'coop'; G.wave = m.wave; roster.clear(); for (const r of m.list) roster.set(r.id, r); for (const p of m.drones) spawnDrone(p.boss, p); updateTeamHud(); } break;
     case 'spawn': if (!host && G.running) spawnDrone(m.boss, m); break;
     case 'shot': if (!host && G.running) { const d = drones.find((x) => x.id === m.did); if (d && !shots.some((x) => x.id === m.id)) spawnShot(d, m); } break;
@@ -1260,7 +1320,7 @@ function onNet(m, from) {
     case 'pf': { const a = avatars.get(from); if (a && G.running) { tracer(a.g.position, new THREE.Vector3(rnd(-0.5, 0.5), rnd(-0.4, 0.3), rnd(-0.5, 0.5)), 0xff6070); burst(a.g.position.clone().add(new THREE.Vector3(0, 0.2, 0)), 0xffb060, 0.2, 1, 0.1); SFX.dshoot(); } break; }
     case 'ph': if (G.running && G.mode === 'pvp' && m.dmg > 0 && m.dmg < 400) { G.lastHit = from; const a = avatars.get(from); hurt(m.dmg, a ? a.g.position : null, !!m.head); } break;
     case 'pk': if (G.running) pvpKill(m.by, m.victim); break;
-    case 'g': { const r = roster.get(from); if (r && typeof m.lat === 'number' && typeof m.lon === 'number') { r.lat = m.lat; r.lon = m.lon; r.acc = m.acc | 0; r.gt = Date.now(); } break; }
+    case 'g': { const r = roster.get(from); if (r && typeof m.lat === 'number' && typeof m.lon === 'number') { r.lat = m.lat; r.lon = m.lon; r.acc = m.acc | 0; r.alt = typeof m.alt === 'number' ? m.alt : null; r.aacc = typeof m.aacc === 'number' ? m.aacc : null; r.gt = Date.now(); } break; }
   }
 }
 net.onMsg = onNet;
@@ -1353,6 +1413,9 @@ async function begin(mode) {
 }
 $('modeBtn').addEventListener('click', () => { roomMode = roomMode === 'coop' ? 'pvp' : 'coop'; $('modeBtn').textContent = roomMode === 'pvp' ? 'MODE: VERSUS' : 'MODE: TRAINING (DRONES)'; });
 $('alignBtn').addEventListener('click', alignTo);
+const setDbg = (v) => { dbgOn = v; localStorage.setItem('rw_dbg', v ? '1' : '0'); $('dbgBtn').classList.toggle('on', v); banner(v ? 'HITBOX DEBUG ON' : 'HITBOX DEBUG OFF'); };
+$('dbgBtn').classList.toggle('on', dbgOn);
+$('dbgBtn').addEventListener('click', () => setDbg(!dbgOn));
 $('goBtn').addEventListener('click', () => begin('solo'));
 $('hostBtn').addEventListener('click', () => begin('host'));
 $('joinBtn').addEventListener('click', () => begin('join'));
@@ -1388,6 +1451,7 @@ window.addEventListener('keydown', (e) => {
   if (e.code === 'KeyZ') setScope(!G.scoped);
   if (e.code === 'KeyR') reload();
   if (e.code === 'KeyG') throwGrenade();
+  if (e.code === 'KeyH') setDbg(!dbgOn);
 });
 window.addEventListener('keyup', (e) => { if (e.code === 'Space') { G.firing = false; G.pressed = false; } });
 document.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -1399,5 +1463,5 @@ loadModels().then(() => {
 }).catch((e) => { $('goBtn').disabled = false; $('goBtn').textContent = 'START ANYWAY'; $('status').textContent = 'Asset error: ' + ((e && e.stack) || e); console.error(e); });
 
 window.__audio = { AK, setCtx(c) { ac = c; bus = null; noiseBuf = null; ensureBus(); }, setOff(o) { sfxOff = o; } };
-window.__rw = { avatarHitT, geo, realPos, alignTo, avatars, sendRel, avatarHit, net, roster, die, respawn, onNet, G, drones, shots, camera, look, fire, startWave, step, throwGrenade, reload, swapWeapon, setScope, resetGame, getLoadout, curSlot, buildViewmodel, updateViewmodel }; // debug handle
+window.__rw = { setDbg, avatarHitT, geo, realPos, alignTo, avatars, sendRel, avatarHit, net, roster, die, respawn, onNet, G, drones, shots, camera, look, fire, startWave, step, throwGrenade, reload, swapWeapon, setScope, resetGame, getLoadout, curSlot, buildViewmodel, updateViewmodel }; // debug handle
 requestAnimationFrame(loop);

@@ -126,6 +126,7 @@
   #down small{display:block;font-size:14px;letter-spacing:.25em;color:#fff;margin-top:4px}
   #roomTag{display:none;position:fixed;bottom:3px;left:8px;z-index:8;padding:3px 14px;font-size:11px;font-weight:800;letter-spacing:.22em;background:rgba(10,16,24,.8);border:1px solid var(--cy);color:var(--cy);pointer-events:auto}
   #geoBox{display:none;align-items:center;gap:6px;font-size:10px;font-weight:700;letter-spacing:.1em;text-shadow:0 1px 3px #000}
+  #dbgBtn{pointer-events:auto;border:1px solid var(--amb);background:rgba(10,16,24,.75);color:var(--amb);font:800 10px var(--font);font-stretch:condensed;letter-spacing:.15em;padding:3px 8px;text-transform:uppercase}#dbgBtn.on{background:rgba(255,176,32,.35)}
   #alignBtn{pointer-events:auto;border:1px solid var(--cy);background:rgba(10,16,24,.75);color:var(--cy);font:800 10px var(--font);font-stretch:condensed;letter-spacing:.15em;padding:3px 8px;text-transform:uppercase}#alignBtn:active{background:rgba(64,224,255,.3)}
   #roomTag.hudm{bottom:auto;top:calc(max(10px,env(safe-area-inset-top)) + 110px);left:max(10px,env(safe-area-inset-left))}
   #board{margin:6px auto;border-collapse:collapse;font-size:15px;letter-spacing:.1em}#board td{padding:3px 14px;text-align:left}#board tr.me{color:var(--acc)}
@@ -146,7 +147,7 @@
   <div id="dmgwrap" style="position:absolute;inset:0;opacity:0;transition:opacity .9s"><div id="dmgring" style="position:absolute;left:50%;top:50%;width:0;height:0"><b style="position:absolute;left:-12px;top:-150px;width:0;height:0;border-left:12px solid transparent;border-right:12px solid transparent;border-bottom:28px solid #ff2040;filter:drop-shadow(0 0 8px #f02)"></b></div></div>
   <canvas id="radar" width="208" height="208"></canvas>
   <div id="top"><div id="wave">WAVE 1</div><div id="score">0</div><div id="lives"></div></div>
-  <div id="tw"><div id="team"></div><div id="geoBox"><span id="geo"></span><button id="alignBtn">ALIGN</button></div></div>
+  <div id="tw"><div id="team"></div><div id="geoBox"><span id="geo"></span><button id="alignBtn">ALIGN</button><button id="dbgBtn">HITBOX</button></div></div>
   <div id="down"></div>
   <div id="feed"></div>
   <div id="banner"></div>
