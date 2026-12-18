@@ -108,9 +108,20 @@ function updateCamera(dt) {
 /* Real-world alignment: GPS position + compass heading                */
 /* ------------------------------------------------------------------ */
 // The game frame is the gyro's arbitrary start direction. geo.off rotates it to true north:  compass bearing = game yaw + geo.off
-const geo = { fix: null, off: 0, trim: 0, src: 'none', cx: 0, cy: 0, abs: null, manual: false, denied: false, watching: false };
+const geo = { fix: null, off: 0, trim: 0, src: 'none', cx: 0, cy: 0, abs: null, manual: false, denied: false, watching: false, sq: null, sqT: 0, calN: 0 };
 window.addEventListener('deviceorientationabsolute', (e) => { if (e.alpha != null) geo.abs = e; });
+// Generic Sensor API (Chrome on Android): absolute (north-referenced) orientation, more reliable than comparing two alpha events
+function startNorthSensor() {
+  try {
+    if (!window.AbsoluteOrientationSensor || geo.sensor) return;
+    const sn = new window.AbsoluteOrientationSensor({ frequency: 30, referenceFrame: 'screen' });
+    sn.addEventListener('reading', () => { geo.sq = sn.quaternion; geo.sqT = performance.now(); });
+    sn.addEventListener('error', () => {});
+    sn.start(); geo.sensor = sn;
+  } catch (_) {}
+}
 function startGeo() {
+  startNorthSensor();
   if (geo.watching || !navigator.geolocation) { if (!navigator.geolocation) geo.denied = true; return; }
   geo.watching = true;
   navigator.geolocation.watchPosition((p) => {
@@ -125,7 +136,13 @@ function updateCompass() {
   if (geo.manual || !look.gyro || !look.data) return;
   let off = null;
   const d = look.data;
-  if (geo.abs && !d.absolute) off = -(geo.abs.alpha - d.alpha) * RAD;                   // Android: absolute vs relative alpha
+  if (geo.sq && performance.now() - geo.sqT < 1000) {                                   // Android: AbsoluteOrientationSensor (east, north, up frame)
+    const wv = new THREE.Vector3(0, 0, -1).applyQuaternion(new THREE.Quaternion(geo.sq[0], geo.sq[1], geo.sq[2], geo.sq[3]));
+    if (Math.abs(wv.z) < 0.85) {
+      const f = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+      off = Math.atan2(wv.x, wv.y) - Math.atan2(f.x, -f.z);
+    }
+  } else if (geo.abs && !d.absolute) off = -(geo.abs.alpha - d.alpha) * RAD;                   // Android: absolute vs relative alpha
   else if (d.absolute) off = 0;                                                         // browser already reports north-based alpha
   else if (typeof d.webkitCompassHeading === 'number' && !(d.webkitCompassAccuracy < 0)) { // iOS
     const f = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
@@ -137,7 +154,7 @@ function updateCompass() {
 }
 // where a roster entry is, relative to me, in game-frame polar coordinates (null if either GPS or north is unknown)
 function realPos(r) {
-  if (!geo.fix || geo.src === 'none' || r.lat == null || r.lon == null) return null;
+  if (!geo.fix || r.lat == null || r.lon == null || (geo.src === 'none' && !visionOn())) return null;   // no compass: with vision on, the beacon sightings supply the missing north
   const e = (r.lon - geo.fix.lon) * RAD * 6371000 * Math.cos(geo.fix.lat * RAD), n = (r.lat - geo.fix.lat) * RAD * 6371000;
   const d = Math.hypot(e, n);
   // 3rd axis: height difference, only trusted when BOTH phones report a decent GPS altitude (it is usually 10-30 m off, so it is rarely used)
@@ -789,7 +806,7 @@ function drawRadar() {
       plot(new THREE.Vector3(Math.sin(sn.az) * dd, 0, -Math.cos(sn.az) * dd), col, 8);
       c.strokeStyle = col; c.lineWidth = 2; const rel = relAngle(new THREE.Vector3(Math.sin(sn.az), 0, -Math.cos(sn.az))), dr = Math.min(1, dd / CFG.radarRange) * (R - 6);
       c.beginPath(); c.arc(R + Math.sin(rel) * dr, R - Math.cos(rel) * dr, 12, 0, 7); c.stroke();
-    } else { c.globalAlpha = visionOn() ? 0.45 : 1; plot(a.g.position, col, 6); c.globalAlpha = 1; }   // GPS-only: approximate
+    } else if (!visionOn() || a.real) { c.globalAlpha = visionOn() ? 0.45 : 1; plot(a.g.position, col, 6); c.globalAlpha = 1; }   // GPS-only: approximate (never draw the made-up virtual layout in vision mode)
   }
   if (G.mode === 'coop') for (const r of roster.values()) { if (r.id === net.id || r.elim) continue; const rp = realPos(r); if (rp) plot(new THREE.Vector3(Math.sin(rp.az) * rp.dist, 0, -Math.cos(rp.az) * rp.dist), '#' + colorOf(r.id).toString(16).padStart(6, '0'), 6); }
   c.fillStyle = '#7dffb0'; c.beginPath(); c.arc(R, R, 4, 0, 7); c.fill();
@@ -1141,7 +1158,8 @@ function trackBeacons() {
     const rp = realPos(r);
     if (rp && rp.d >= 8) {
       let delta = rp.az - az; delta = Math.atan2(Math.sin(delta), Math.cos(delta));
-      if (Math.abs(delta) < 0.9) geo.trim = Math.max(-Math.PI, Math.min(Math.PI, geo.trim + delta * Math.min(0.12, (rp.d - 6) / 30)));
+      const w = Math.min(0.12, (rp.d - 6) / 30) * (Math.abs(delta) < 0.9 ? 1 : 0.5);   // big disagreements (bad compass) are corrected more slowly
+      geo.trim = Math.atan2(Math.sin(geo.trim + delta * w), Math.cos(geo.trim + delta * w)); geo.calN++;
     }
   }
   return out;
@@ -1401,9 +1419,10 @@ function updateTeamHud() {
   else {
     $('geoBox').style.display = 'flex';
     const gps = geo.fix ? `GPS ±${Math.round(geo.fix.acc || 0)}m` : geo.denied ? 'GPS DENIED' : 'GPS…';
-    const north = geo.src === 'compass' ? 'COMPASS' : geo.src === 'manual' ? 'ALIGNED' : 'NO NORTH';
+    let north = geo.src === 'compass' ? 'COMPASS' : geo.src === 'manual' ? 'ALIGNED' : 'NO COMPASS';
+    if (visionOn() && geo.calN < 8) north += ' · LOOK AT A FRIEND TO CALIBRATE'; else if (geo.calN >= 8) north += ' + CAMERA ✓';
     gl.textContent = `${gps} · ${north}`;
-    gl.style.color = geo.fix && geo.src !== 'none' ? 'var(--acc)' : 'var(--amb)';
+    gl.style.color = geo.fix && (geo.src !== 'none' || geo.calN >= 8) && !(visionOn() && geo.calN < 8) ? 'var(--acc)' : 'var(--amb)';
   }
   const rt = $('roomTag');
   if (net.mode === 'solo') rt.style.display = 'none';

@@ -50,3 +50,6 @@ GPS can't do better than ~3 m, so Versus hits are decided by the **camera**: eve
 
 ### Radar: vision lock + automatic compass correction
 Each phone's compass has its own error, which made radar blips wrong on one phone. Now the camera also scans the whole frame for friends' beacons (~6x per second): a friend you can see is plotted on the radar at their **exact bearing** (ringed blip, distance from GPS); friends you can't see are dim GPS-only blips. Every sighting is compared with the GPS bearing to **correct this phone's compass** (`trim`, shown in DEBUG) — it improves while you play, strongest when friends are >8 m away. ALIGN still works as a manual override. Tip: wave the phone in a figure-8 to calibrate its compass.
+
+### Compass fixes
+North now comes from Android's AbsoluteOrientationSensor when available (falls back to the absolute-orientation event). If a phone has **no** usable compass, the camera calibrates north by itself: look at a friend's beacon (>8 m away) for a few seconds. The squad panel shows `LOOK AT A FRIEND TO CALIBRATE` until about 8 sightings, then `+ CAMERA ✓`. Large compass errors are corrected too, just more slowly.
