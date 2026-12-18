@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>Real War — AR Prototype</title>
 <script type="importmap">{"imports":{"three":"./vendor/three.module.js","three/addons/":"./vendor/addons/"}}</script>
@@ -217,6 +217,16 @@
     window.addEventListener('error',function(ev){ show((ev.message||'script error')+(ev.filename?' @'+ev.filename.split('/').pop()+':'+ev.lineno:'')); });
     window.addEventListener('unhandledrejection',function(ev){ show(String(ev.reason&&ev.reason.message||ev.reason)); });
     if(window.HTMLScriptElement&&HTMLScriptElement.supports&&!HTMLScriptElement.supports('importmap')) show('this browser is too old (no import maps) - update iOS/Chrome');
+  })();
+</script>
+<script>
+  // iOS Safari ignores user-scalable=no: block double-tap zoom and pinch zoom by hand
+  (function(){
+    var o={passive:false}, lt=0;
+    ['gesturestart','gesturechange','gestureend'].forEach(function(t){document.addEventListener(t,function(e){e.preventDefault();},o);});
+    document.addEventListener('touchend',function(e){var n=Date.now();if(n-lt<350&&!/^(INPUT|TEXTAREA)$/.test(e.target.tagName))e.preventDefault();lt=n;},o);
+    document.addEventListener('touchmove',function(e){if(e.touches.length>1)e.preventDefault();},o);
+    document.addEventListener('dblclick',function(e){e.preventDefault();},o);
   })();
 </script>
 <script src="vendor/peerjs.min.js"></script>
