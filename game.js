@@ -293,7 +293,7 @@ const G = {
 };
 const LIVES = 3;
 const roster = new Map();   // peer id -> {id,name,lives,elim,down,score,kills}
-let droneSeq = 0, shotSeq = 0, netT = 0, roomMode = 'coop';
+let droneSeq = 0, shotSeq = 0, netT = 0, roomMode = 'pvp';
 const avatars = new Map();   // versus: opponent id -> {g, mat, ph, flash, id}
 const drones = [], shots = [], fx = [], grenades = [], tracers = [];
 
@@ -798,7 +798,7 @@ function updateHud(dt) {
   $('hpnum').textContent = Math.max(0, Math.ceil(G.hp)); $('arnum').textContent = Math.ceil(G.armor);
   if (tagT > 0) { tagT -= dt; if (tagT <= 0) $('tag').style.opacity = 0; }
   hud.score.textContent = G.score;
-  hud.wave.textContent = G.mode === 'pvp' ? 'VERSUS' : `WAVE ${Math.max(1, G.wave)}`;
+  hud.wave.textContent = G.mode === 'pvp' ? 'VERSUS' : `TRAINING · WAVE ${Math.max(1, G.wave)}`;
   const gr = G.gCd > 0;
   hud.gren.textContent = gr ? `GRENADE ${G.gCd.toFixed(0)}s` : 'GRENADE READY';
   hud.gcd.style.clipPath = `inset(0 0 ${gr ? 100 - (G.gCd / CFG.grenadeCd) * 100 : 100}% 0)`;
@@ -1317,7 +1317,7 @@ async function begin(mode) {
   resize();
   showLoadout();
 }
-$('modeBtn').addEventListener('click', () => { roomMode = roomMode === 'coop' ? 'pvp' : 'coop'; $('modeBtn').textContent = roomMode === 'pvp' ? 'MODE: VERSUS' : 'MODE: CO-OP'; });
+$('modeBtn').addEventListener('click', () => { roomMode = roomMode === 'coop' ? 'pvp' : 'coop'; $('modeBtn').textContent = roomMode === 'pvp' ? 'MODE: VERSUS' : 'MODE: TRAINING (DRONES)'; });
 $('alignBtn').addEventListener('click', alignTo);
 $('goBtn').addEventListener('click', () => begin('solo'));
 $('hostBtn').addEventListener('click', () => begin('host'));
@@ -1360,7 +1360,7 @@ document.addEventListener('contextmenu', (e) => e.preventDefault());
 
 $('goBtn').disabled = true;
 loadModels().then(() => {
-  for (const id of ['goBtn', 'hostBtn', 'joinBtn', 'modeBtn']) $(id).disabled = false; $('goBtn').textContent = 'SOLO';
+  for (const id of ['goBtn', 'hostBtn', 'joinBtn', 'modeBtn']) $(id).disabled = false; $('goBtn').textContent = 'TRAINING';
   if (failed.length) $('status').textContent = 'Some models failed to load (using simple shapes): ' + failed.join(' | ');
 }).catch((e) => { $('goBtn').disabled = false; $('goBtn').textContent = 'START ANYWAY'; $('status').textContent = 'Asset error: ' + ((e && e.stack) || e); console.error(e); });
 
