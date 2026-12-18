@@ -116,7 +116,9 @@ function startGeo() {
   navigator.geolocation.watchPosition((p) => {
     const c = p.coords, f = geo.fix;
     // light smoothing against GPS jitter
+    const prev = geo.fix;
     geo.fix = f && Date.now() - f.t < 5000 ? { lat: f.lat + (c.latitude - f.lat) * 0.5, lon: f.lon + (c.longitude - f.lon) * 0.5, acc: c.accuracy, t: Date.now() } : { lat: c.latitude, lon: c.longitude, acc: c.accuracy, t: Date.now() };
+    if (net.mode !== 'solo' && G.running) sendRel('*', { t: 'g', lat: +geo.fix.lat.toFixed(7), lon: +geo.fix.lon.toFixed(7), acc: Math.round(c.accuracy || 0) });   // share every fix right away
   }, () => { geo.denied = true; }, { enableHighAccuracy: true, maximumAge: 1000, timeout: 20000 });
 }
 function updateCompass() {
@@ -509,11 +511,8 @@ function fireRays(w, skin) {
     }
     let avHead = false;
     for (const a of avatars.values()) {
-      const sc = a.g.scale.x;
-      let t = raySphere(dir, a.g.position.clone().addScaledVector(HEAD_OFF, sc), 0.2 * sc);
-      if (t > 0 && t < bt) { bt = t; best = a; kind = 'av'; avHead = true; }
-      t = raySphere(dir, a.g.position.clone().addScaledVector(BODY_OFF, sc), 0.5 * sc);
-      if (t > 0 && t < bt) { bt = t; best = a; kind = 'av'; avHead = false; }
+      const h = avatarHitT(a, dir);
+      if (h && h.t < bt) { bt = h.t; best = a; kind = 'av'; avHead = h.head; }
     }
     const end = dir.clone().multiplyScalar(best ? bt : 40);
     tracer(muzzle, end, col);
@@ -1059,17 +1058,18 @@ function nameSprite(name, color) {
   return sp;
 }
 function buildAvatar(id, name) {
-  const color = colorOf(id), g = new THREE.Group();
+  const color = colorOf(id), g = new THREE.Group(), bodyGrp = new THREE.Group();
   const mat = new THREE.MeshStandardMaterial({ color: 0x2f3f33, roughness: 0.65, metalness: 0.25, emissive: color, emissiveIntensity: 0.1 });
-  g.add(new THREE.Mesh(avGeo.body, mat));
+  bodyGrp.add(new THREE.Mesh(avGeo.body, mat));
   const head = new THREE.Mesh(avGeo.head, new THREE.MeshStandardMaterial({ color: 0x1b231d, roughness: 0.45, metalness: 0.35 }));
-  head.position.copy(HEAD_OFF); g.add(head);
-  const visor = new THREE.Mesh(avGeo.visor, new THREE.MeshBasicMaterial({ color, toneMapped: false })); visor.position.set(0, 0.7, 0.13); g.add(visor);
-  const plate = new THREE.Mesh(avGeo.plate, new THREE.MeshStandardMaterial({ color: 0x151c17, roughness: 0.5, metalness: 0.4, emissive: color, emissiveIntensity: 0.25 })); plate.position.set(0, 0.12, 0.22); g.add(plate);
-  const gl = glow(color, 1.8, 0.28); gl.position.z = -0.1; g.add(gl);
-  g.add(nameSprite(name, color));
+  head.position.copy(HEAD_OFF); bodyGrp.add(head);
+  const visor = new THREE.Mesh(avGeo.visor, new THREE.MeshBasicMaterial({ color, toneMapped: false })); visor.position.set(0, 0.7, 0.13); bodyGrp.add(visor);
+  const plate = new THREE.Mesh(avGeo.plate, new THREE.MeshStandardMaterial({ color: 0x151c17, roughness: 0.5, metalness: 0.4, emissive: color, emissiveIntensity: 0.25 })); plate.position.set(0, 0.12, 0.22); bodyGrp.add(plate);
+  const gl = glow(color, 1.8, 0.28); gl.position.z = -0.1; bodyGrp.add(gl);
+  const tag = nameSprite(name, color);
+  g.add(bodyGrp); g.add(tag);
   g.scale.setScalar(1.25);
-  return { id, g, mat, ph: rnd(0, 6), flash: 0 };
+  return { id, g, mat, bodyGrp, tag, ph: rnd(0, 6), flash: 0, real: false };
 }
 function clearAvatars() { for (const a of avatars.values()) scene.remove(a.g); avatars.clear(); }
 function updateAvatars(dt) {
@@ -1086,18 +1086,51 @@ function updateAvatars(dt) {
     if (rp) {   // real GPS + compass position, smoothed
       if (a.az == null) { a.az = rp.az; a.dist = rp.dist; }
       let da = rp.az - a.az; da = Math.atan2(Math.sin(da), Math.cos(da));
-      a.az += da * Math.min(1, dt * 3); a.dist += (rp.dist - a.dist) * Math.min(1, dt * 3);
-      az = a.az; dist = a.dist; y = -0.35; a.real = true;
+      a.az += da * Math.min(1, dt * 5); a.dist += (rp.dist - a.dist) * Math.min(1, dt * 5);
+      az = a.az; dist = a.dist; y = -0.7; a.real = true;
     } else {    // no fix: virtual layout in front of / around you
       az = G.yaw0 + (n > 1 ? (k * 2 * Math.PI) / n : 0) + 0.45 * Math.sin(t * 0.35 + a.ph);
       dist = 7 + 1.4 * Math.sin(t * 0.5 + a.ph * 2); a.az = null; a.real = false;
     }
     a.g.position.set(Math.sin(az) * dist, y, -Math.cos(az) * dist);
+    a.bodyGrp.visible = !a.real;                       // a real person is already visible through the camera: the hitbox itself is invisible
+    a.g.scale.setScalar(a.real ? 1 : 1.25);
+    a.tag.position.y = a.real ? 1.25 : 1.15;
     a.g.lookAt(0, a.g.position.y, 0);
     a.flash = Math.max(0, a.flash - dt);
     a.mat.emissiveIntensity = a.flash > 0 ? 0.9 : 0.1;
   });
   for (const [id, a] of avatars) if (!keep.has(id)) { scene.remove(a.g); avatars.delete(id); }
+}
+// ray (from the camera at the origin) vs vertical capsule p0..p1 radius r -> distance or -1
+const _w = new THREE.Vector3(), _v = new THREE.Vector3(), _q2 = new THREE.Vector3();
+function rayCapsule(dir, p0, p1, r) {
+  _v.subVectors(p1, p0); _w.copy(p0).negate();
+  const b = dir.dot(_v), c = _v.dot(_v), d = dir.dot(_w), e = _v.dot(_w), den = c - b * b;
+  let sc = den > 1e-9 ? (e - b * d) / den : 0;          // position along the segment closest to the ray
+  sc = Math.max(0, Math.min(1, sc));
+  _q2.copy(p0).addScaledVector(_v, sc);
+  const t = dir.dot(_q2);
+  if (t <= 0) return -1;
+  return _q2.distanceTo(_w.copy(dir).multiplyScalar(t)) < r ? t : -1;
+}
+// human-sized hitbox of a tracked (real) player, relative to the camera at eye height ~1.5 m: feet -1.5, head centre +0.1
+const P0 = new THREE.Vector3(), P1 = new THREE.Vector3();
+function avatarHitT(a, dir) {
+  const p = a.g.position;
+  if (a.real) {
+    let bt = -1, head = false;
+    const th = raySphere(dir, P0.set(p.x, 0.1, p.z), 0.14);
+    if (th > 0) { bt = th; head = true; }
+    const tb = rayCapsule(dir, P0.set(p.x, -1.35, p.z), P1.set(p.x, -0.12, p.z), 0.27);
+    if (tb > 0 && (bt < 0 || tb < bt)) { bt = tb; head = false; }
+    return bt > 0 ? { t: bt, head } : null;
+  }
+  const sc = a.g.scale.x;
+  let t = raySphere(dir, P0.copy(p).addScaledVector(HEAD_OFF, sc), 0.2 * sc);
+  if (t > 0) return { t, head: true };
+  t = raySphere(dir, P0.copy(p).addScaledVector(BODY_OFF, sc), 0.5 * sc);
+  return t > 0 ? { t, head: false } : null;
 }
 function avatarHit(a, dmg, head, pos) {
   a.flash = 0.12;
@@ -1202,11 +1235,11 @@ function onNet(m, from) {
   switch (m.t) {
     case 'hello': if (host) { roster.set(from, { id: from, name: String(m.name || 'ALLY').slice(0, 10), lives: LIVES, elim: false, down: false, dep: false, score: 0, kills: 0 }); sendTo(from, { t: 'cfg', mode: roomMode }); pushPlayers(); if (G.running) banner(`${String(m.name || 'ALLY').slice(0, 10)} JOINED`); } break;
     case 'ready': if (host) { if (roster.has(from)) { roster.get(from).dep = true; pushPlayers(); } sendTo(from, { t: 'snap', mode: G.mode, wave: G.wave, list: [...roster.values()], drones: drones.map((d) => ({ id: d.id, boss: d.boss, az: d.az, dist: d.dist, tgt: d.tgt, y: d.y, speed: d.speed, ph: d.ph, hp: d.hp, maxhp: d.maxhp })) }); } break;
-    case 'me': if (host && roster.has(from)) { roster.set(from, { id: from, name: roster.get(from).name, lives: m.lives | 0, elim: !!m.elim, down: !!m.down, score: m.score | 0, kills: m.kills | 0, dep: !!roster.get(from).dep, lat: typeof m.lat === 'number' ? m.lat : null, lon: typeof m.lon === 'number' ? m.lon : null, acc: m.acc | 0 }); pushPlayers(); checkAllElim(); } break;
+    case 'me': if (host && roster.has(from)) { roster.set(from, { id: from, name: roster.get(from).name, lives: m.lives | 0, elim: !!m.elim, down: !!m.down, score: m.score | 0, kills: m.kills | 0, dep: !!roster.get(from).dep, ...(roster.get(from).gt && Date.now() - roster.get(from).gt < 2500 ? { lat: roster.get(from).lat, lon: roster.get(from).lon, acc: roster.get(from).acc, gt: roster.get(from).gt } : { lat: typeof m.lat === 'number' ? m.lat : null, lon: typeof m.lon === 'number' ? m.lon : null, acc: m.acc | 0 }) }); pushPlayers(); checkAllElim(); } break;
     case 'hit': if (host) { const d = drones.find((x) => x.id === m.id); if (d && m.amt > 0 && m.amt < 500) { d.hp -= m.amt; d.flash = 0.12; if (d.hp <= 0) killDrone(d, m.crit, from); } } break;
     case 'sdown': if (host) { const s = shots.find((x) => x.id === m.id); if (s) shotDown(s, true); bcast({ t: 'sgone', id: m.id }, from); } break;
     case 'sgone': { const s = shots.find((x) => x.id === m.id); if (s) shotDown(s, true); break; }
-    case 'players': if (!host) { roster.clear(); for (const r of m.list) roster.set(r.id, r); updateTeamHud(); } break;
+    case 'players': if (!host) { const old = new Map(roster); roster.clear(); for (const r of m.list) { const o = old.get(r.id); if (o && o.gt && Date.now() - o.gt < 2500 && r.id !== net.id) { r.lat = o.lat; r.lon = o.lon; r.acc = o.acc; r.gt = o.gt; } roster.set(r.id, r); } updateTeamHud(); } break;
     case 'snap': if (!host && G.running) { G.mode = m.mode || 'coop'; G.wave = m.wave; roster.clear(); for (const r of m.list) roster.set(r.id, r); for (const p of m.drones) spawnDrone(p.boss, p); updateTeamHud(); } break;
     case 'spawn': if (!host && G.running) spawnDrone(m.boss, m); break;
     case 'shot': if (!host && G.running) { const d = drones.find((x) => x.id === m.did); if (d && !shots.some((x) => x.id === m.id)) spawnShot(d, m); } break;
@@ -1227,6 +1260,7 @@ function onNet(m, from) {
     case 'pf': { const a = avatars.get(from); if (a && G.running) { tracer(a.g.position, new THREE.Vector3(rnd(-0.5, 0.5), rnd(-0.4, 0.3), rnd(-0.5, 0.5)), 0xff6070); burst(a.g.position.clone().add(new THREE.Vector3(0, 0.2, 0)), 0xffb060, 0.2, 1, 0.1); SFX.dshoot(); } break; }
     case 'ph': if (G.running && G.mode === 'pvp' && m.dmg > 0 && m.dmg < 400) { G.lastHit = from; const a = avatars.get(from); hurt(m.dmg, a ? a.g.position : null, !!m.head); } break;
     case 'pk': if (G.running) pvpKill(m.by, m.victim); break;
+    case 'g': { const r = roster.get(from); if (r && typeof m.lat === 'number' && typeof m.lon === 'number') { r.lat = m.lat; r.lon = m.lon; r.acc = m.acc | 0; r.gt = Date.now(); } break; }
   }
 }
 net.onMsg = onNet;
@@ -1365,5 +1399,5 @@ loadModels().then(() => {
 }).catch((e) => { $('goBtn').disabled = false; $('goBtn').textContent = 'START ANYWAY'; $('status').textContent = 'Asset error: ' + ((e && e.stack) || e); console.error(e); });
 
 window.__audio = { AK, setCtx(c) { ac = c; bus = null; noiseBuf = null; ensureBus(); }, setOff(o) { sfxOff = o; } };
-window.__rw = { geo, realPos, alignTo, avatars, sendRel, avatarHit, net, roster, die, respawn, onNet, G, drones, shots, camera, look, fire, startWave, step, throwGrenade, reload, swapWeapon, setScope, resetGame, getLoadout, curSlot, buildViewmodel, updateViewmodel }; // debug handle
+window.__rw = { avatarHitT, geo, realPos, alignTo, avatars, sendRel, avatarHit, net, roster, die, respawn, onNet, G, drones, shots, camera, look, fire, startWave, step, throwGrenade, reload, swapWeapon, setScope, resetGame, getLoadout, curSlot, buildViewmodel, updateViewmodel }; // debug handle
 requestAnimationFrame(loop);

@@ -38,3 +38,5 @@ Host picks **MODE: VERSUS** before CREATE ROOM. No drones: each opponent appears
 In rooms, each phone shares its GPS position with the room. Opponents (Versus) are drawn where they really are, allies show on the radar in Co-op. North comes from the compass (Android: absolute orientation; iOS: webkitCompassHeading). If the compass is off, **point the crosshair at a friend who is >6 m away and tap ALIGN** — their GPS bearing then calibrates your north. Without a GPS fix, the old virtual layout is used.
 
 > Drones now appear **only in TRAINING** (solo button, or MODE: TRAINING in a room). CREATE ROOM defaults to VERSUS.
+
+> With a GPS + compass fix, opponents have **no visible body**: a human-sized invisible hitbox (head sphere + body capsule, feet to head at ~1.5 m eye height) is placed at their real position; you shoot the real person you see through the camera. Without a fix the virtual soldier is shown instead. GPS fixes are shared instantly (not once a second).
