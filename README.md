@@ -56,3 +56,6 @@ North now comes from Android's AbsoluteOrientationSensor when available (falls b
 
 ### CAL COLOR (per-phone colour calibration)
 Cameras differ: one phone may see a friend's GREEN as more yellow, or washed out. Aim the crosshair at the friend's beacon and tap **CAL COLOR**; the phone learns that colour (hue, saturation, brightness) and saves it. **RESET CAL** clears it. If the squad panel keeps saying `NO BEACON SEEN YET`, calibrate on that phone.
+
+### Blinking beacons
+A beacon now **flashes** (~3.3 Hz); a steady red shirt or coloured wall does not count. The camera is sampled on every video frame; a colour is accepted only if it is seen both lit and dark within ~1 s, so it must be a real flashing beacon. The `?beacon=N` page flashes automatically (add `&steady=1` for a steady screen). Use **BLINK: ON/OFF** in the squad panel to allow steady beacons (LED vest) — the DEBUG line marks each colour `~` (flashing, accepted) or `=` (steady, ignored). If CAL COLOR says there's no colour, tap again: it may have caught the dark phase.

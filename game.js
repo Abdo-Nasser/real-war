@@ -1085,7 +1085,7 @@ const BEACONS = [
   { name: 'BLUE', hex: '#2a6bff', h: 225, tol: 25 },
   { name: 'YELLOW', hex: '#ffd800', h: 52, tol: 16 },
 ];
-const vis = { camOk: false, on: localStorage.getItem('rw_vision') !== '0', min: Number(localStorage.getItem('rw_vismin') || 0.004), sat: 0.55, val: 0.45, maxFrac: 0.25, last: null, lastT: 0 };
+const vis = { camOk: false, on: localStorage.getItem('rw_vision') !== '0', min: Number(localStorage.getItem('rw_vismin') || 0.004), sat: 0.55, val: 0.45, maxFrac: 0.25, blink: localStorage.getItem('rw_blink') !== '0', win: 0.9, last: null, lastT: 0 };
 const bcv = document.createElement('canvas'); bcv.width = bcv.height = 64;
 const bctx = bcv.getContext('2d', { willReadFrequently: true });
 const visionOn = () => G.mode === 'pvp' && vis.camOk && vis.on;
@@ -1121,15 +1121,52 @@ function scanBeacons() {
   for (let i = 0; i < d.length; i += 4) { const k = classify(d[i], d[i + 1], d[i + 2]); if (k >= 0) cnt[k]++; }
   return cnt.map((c) => c / 4096);
 }
+// ---- blinking beacons: a real beacon flashes (~3.3 Hz), a red shirt or a wall does not. We keep ~1 s of recent samples per colour and
+// only accept a colour that is seen BOTH lit and dark inside the window (modulation), so steady same-coloured things never count.
+const rhist = [[], [], [], []], thist = [[], [], [], []];
+let lastSample = 0;
+const push = (arr, o) => { const t = o.t; arr.push(o); while (arr.length && t - arr[0].t > 1500) arr.shift(); };
+function sampleRoi() {
+  const f = scanBeacons(); if (!f) return;
+  const t = performance.now(); lastSample = t;
+  for (let k = 0; k < 4; k++) push(rhist[k], { t, v: f[k] });
+}
+// {max,min,ok,n} of a series over the last vis.win seconds; ok = bright enough AND clearly flashing
+function blinkState(arr, minOn) {
+  const t1 = performance.now(), lim = t1 - vis.win * 1000;
+  let mx = 0, mn = Infinity, n = 0, best = null;
+  for (let i = arr.length - 1; i >= 0; i--) {
+    const e = arr[i]; if (e.t < lim) break;
+    n++; if (e.v > mx) { mx = e.v; best = e; } if (e.v < mn) mn = e.v;
+  }
+  if (!n) return { max: 0, min: 0, ok: false, n: 0, best: null };
+  const fresh = t1 - arr[arr.length - 1].t < 400;
+  return { max: mx, min: mn, n, best, ok: fresh && n >= 4 && mx >= minOn && mn <= mx * 0.3 };
+}
 // which opponent (if any) is under the crosshair right now
 function beaconTarget() {
-  const f = scanBeacons(); if (!f) return null;
+  let f = null;
+  if (!vis.blink) { f = scanBeacons(); if (!f) return null; }
   let best = null;
   for (const r of roster.values()) {
     if (r.id === net.id || r.elim || r.down || !r.dep || r.bc == null) continue;
-    if (f[r.bc] >= vis.min && (!best || f[r.bc] > best.f)) best = { id: r.id, f: f[r.bc] };
+    let score = 0;
+    if (vis.blink) { const st = blinkState(rhist[r.bc], vis.min); if (st.ok) score = st.max; } else if (f[r.bc] >= vis.min) score = f[r.bc];
+    if (score > 0 && (!best || score > best.f)) best = { id: r.id, f: score };
   }
   return best;
+}
+// feed the detectors on every camera frame (requestVideoFrameCallback), so the blink pattern is sampled fast enough
+let vloop = false, vtick = 0;
+function startVisionLoop() {
+  if (vloop) return; vloop = true;
+  const v = $('cam');
+  const tick = () => {
+    if (visionOn()) { sampleRoi(); if ((vtick++ & 1) === 0) trackBeacons(); }
+    if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(tick); else setTimeout(tick, 45);
+  };
+  if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(tick); else setTimeout(tick, 45);
+  setInterval(() => { if (visionOn() && performance.now() - lastSample > 300) { sampleRoi(); trackBeacons(); } }, 100);   // watchdog if frame callbacks stall
 }
 // point the crosshair at a friend's beacon and tap CAL COLOR: learns how THIS camera sees that colour
 function calibrateColor() {
@@ -1147,7 +1184,7 @@ function calibrateColor() {
   }
   let pk = 0; for (let b = 1; b < 36; b++) if (bins[b] + bins[(b + 35) % 36] * 0.5 + bins[(b + 1) % 36] * 0.5 > bins[pk] + bins[(pk + 35) % 36] * 0.5 + bins[(pk + 1) % 36] * 0.5) pk = b;
   const hc = pk * 10 + 5, near = px.filter(([h]) => { let dh = Math.abs(h - hc); if (dh > 180) dh = 360 - dh; return dh <= 18; });
-  if (near.length < 25) return banner('NO BEACON COLOUR UNDER THE CROSSHAIR');
+  if (near.length < 25) return banner('NO BEACON COLOUR UNDER THE CROSSHAIR - tap again (it may be in its dark blink phase)');
   let sx2 = 0, sy2 = 0, ss = 0, sv = 0;
   for (const [h, sa, va] of near) { sx2 += Math.cos(h * RAD); sy2 += Math.sin(h * RAD); ss += sa; sv += va; }
   const h = (Math.atan2(sy2, sx2) / RAD + 360) % 360, sa = ss / near.length, va = sv / near.length;
@@ -1172,7 +1209,6 @@ const seen = new Map();   // player id -> { az, el, t }
 const tcv = document.createElement('canvas'); tcv.width = 160; tcv.height = 90;
 const tctx = tcv.getContext('2d', { willReadFrequently: true });
 const _ray = new THREE.Vector3();
-let trackT = 0;
 function trackBeacons() {
   const v = $('cam');
   if (!v || !v.videoWidth || v.readyState < 2) return null;
@@ -1184,19 +1220,27 @@ function trackBeacons() {
     const k = classify(d[i], d[i + 1], d[i + 2]);
     if (k >= 0) { n[k]++; sx[k] += p % 160; sy[k] += (p / 160) | 0; }
   }
+  const tNow = performance.now();
+  for (let k = 0; k < 4; k++) push(thist[k], { t: tNow, n: n[k], sx: sx[k], sy: sy[k] });
   const sc = Math.max(W / vw, H / vh) * (zoom || 1);
   camera.updateMatrixWorld();
   const out = [];
   for (const r of roster.values()) {
     if (r.id === net.id || r.elim || r.down || !r.dep || r.bc == null) continue;
     const k = r.bc;
-    if (n[k] < 5 || n[k] > 160 * 90 * vis.maxFrac) continue;                 // too small = noise; too big = a coloured wall, not a person
-    const px = (sx[k] / n[k] + 0.5) * (vw / 160), py = (sy[k] / n[k] + 0.5) * (vh / 90);
+    let u = { n: n[k], sx: sx[k], sy: sy[k] };
+    if (vis.blink) {                                                          // use the brightest (lit) frame of the last second, and require flashing
+      const st = blinkState(thist[k].map((e) => ({ t: e.t, v: e.n })), 5);
+      if (!st.ok) continue;
+      const e = thist[k].find((q) => q.t === st.best.t); u = e || u;
+    }
+    if (u.n < 5 || u.n > 160 * 90 * vis.maxFrac) continue;                    // too small = noise; too big = a coloured wall, not a person
+    const px = (u.sx / u.n + 0.5) * (vw / 160), py = (u.sy / u.n + 0.5) * (vh / 90);
     const scx = W / 2 + (px - vw / 2) * sc, scy = H / 2 + (py - vh / 2) * sc;
     _ray.set((scx / W) * 2 - 1, -(scy / H) * 2 + 1, 0.5).unproject(camera).normalize();
     const az = Math.atan2(_ray.x, -_ray.z), el = Math.asin(Math.max(-1, Math.min(1, _ray.y)));
     seen.set(r.id, { az, el, t: performance.now() });
-    out.push({ id: r.id, k, n: n[k], az });
+    out.push({ id: r.id, k, n: u.n, az });
     // compass correction: GPS says the friend is at bearing b (needs distance), the camera says it is at az -> shift the trim
     const rp = realPos(r);
     if (rp && rp.d >= 8) {
@@ -1209,16 +1253,16 @@ function trackBeacons() {
 }
 const seenFresh = (id) => { const s2 = seen.get(id); return s2 && performance.now() - s2.t < 3000 ? s2 : null; };
 function updateRoi(dt) {
-  if (visionOn()) { trackT -= dt; if (trackT <= 0) { trackT = 0.16; trackBeacons(); } }
   const roi = $('roi');
   if (!dbgOn || !visionOn()) { roi.style.display = 'none'; return; }
   const px = roiPx(); roi.style.display = 'block'; roi.style.width = roi.style.height = px + 'px'; roi.style.margin = `${-px / 2}px 0 0 ${-px / 2}px`;
   vis.lastT -= dt;
   if (vis.lastT <= 0) {
-    vis.lastT = 0.15; const f = scanBeacons(); vis.last = f;
-    const hit = f && beaconTarget();
+    vis.lastT = 0.12;
+    const hit = beaconTarget();
     roi.style.borderColor = hit ? '#ff4655' : '#7dffb0';
-    $('roiTxt').innerHTML = (f ? f.map((v, k) => `<span style="color:${BEACONS[k].hex}">${(v * 100).toFixed(1)}</span>`).join(' · ') + (hit ? ' · HIT' : '') : 'no camera frame') + `<br><small>compass ${geo.src} ${(geo.off * 57.3).toFixed(0)}° trim ${(geo.trim * 57.3).toFixed(0)}° · seen ${[...seen.keys()].filter(seenFresh).length}</small>`;
+    const cells = [0, 1, 2, 3].map((k) => { const st = blinkState(rhist[k], vis.min); const last = rhist[k].length ? rhist[k][rhist[k].length - 1].v : 0; return `<span style="color:${BEACONS[k].hex}">${(last * 100).toFixed(1)}${vis.blink ? (st.ok ? '~' : st.max >= vis.min ? '=' : '') : ''}</span>`; });
+    $('roiTxt').innerHTML = cells.join(' · ') + (hit ? ' · HIT' : '') + `<br><small>${vis.blink ? '~ flashing ✓, = steady (ignored)' : 'steady mode'} · compass ${geo.src} ${(geo.off * 57.3).toFixed(0)}° trim ${(geo.trim * 57.3).toFixed(0)}° · seen ${[...seen.keys()].filter(seenFresh).length}</small>`;
   }
 }
 
@@ -1574,7 +1618,7 @@ async function begin(mode) {
     try { await within(screen.orientation && screen.orientation.lock ? screen.orientation.lock('landscape') : null, 1500, null); } catch (_) {}
     try { navigator.wakeLock && navigator.wakeLock.request('screen').catch(() => {}); } catch (_) {}
     await new Promise((r) => setTimeout(r, 400)); // let first deviceorientation event land
-    vis.camOk = cam === 'ok';
+    vis.camOk = cam === 'ok'; if (vis.camOk) startVisionLoop();
     sensors = `camera: ${cam} · gyro: ${look.gyro ? 'ok' : motion ? 'none (drag to look)' : 'denied'}`;
   }
   if (mode !== 'solo') {
@@ -1603,6 +1647,9 @@ $('dbgBtn').addEventListener('click', () => setDbg(!dbgOn));
 const setVis = (v) => { vis.on = v; localStorage.setItem('rw_vision', v ? '1' : '0'); $('visBtn').textContent = v ? 'AIM: BEACON' : 'AIM: GPS'; updateTeamHud(); banner(v ? 'CAMERA BEACON HITS' : 'GPS HITBOX HITS'); };
 $('visBtn').textContent = vis.on ? 'AIM: BEACON' : 'AIM: GPS';
 $('visBtn').addEventListener('click', () => setVis(!vis.on));
+const setBlink = (v) => { vis.blink = v; localStorage.setItem('rw_blink', v ? '1' : '0'); $('blinkBtn').textContent = v ? 'BLINK: ON' : 'BLINK: OFF'; for (const a of [...rhist, ...thist]) a.length = 0; banner(v ? 'FLASHING BEACONS REQUIRED' : 'STEADY BEACONS ALLOWED'); };
+$('blinkBtn').textContent = vis.blink ? 'BLINK: ON' : 'BLINK: OFF';
+$('blinkBtn').addEventListener('click', () => setBlink(!vis.blink));
 $('calBtn').addEventListener('click', calibrateColor);
 $('calRst').addEventListener('click', resetCal);
 $('calRst').style.display = Object.keys(cal).length ? '' : 'none';
@@ -1659,5 +1706,5 @@ loadModels().then(() => {
 }).catch((e) => { $('goBtn').disabled = false; $('goBtn').textContent = 'START ANYWAY'; $('status').textContent = 'Asset error: ' + ((e && e.stack) || e); console.error(e); });
 
 window.__audio = { AK, setCtx(c) { ac = c; bus = null; noiseBuf = null; ensureBus(); }, setOff(o) { sfxOff = o; } };
-window.__rw = { calibrateColor, resetCal, cal: () => cal, seen, geo2: geo, trackBeacons, vis, BEACONS, scanBeacons, beaconTarget, setDbg, avatarHitT, geo, realPos, alignTo, avatars, sendRel, avatarHit, net, roster, die, respawn, onNet, G, drones, shots, camera, look, fire, startWave, step, throwGrenade, reload, swapWeapon, setScope, resetGame, getLoadout, curSlot, buildViewmodel, updateViewmodel }; // debug handle
+window.__rw = { rhist, blinkState, sampleRoi, startVisionLoop, setBlink, calibrateColor, resetCal, cal: () => cal, seen, geo2: geo, trackBeacons, vis, BEACONS, scanBeacons, beaconTarget, setDbg, avatarHitT, geo, realPos, alignTo, avatars, sendRel, avatarHit, net, roster, die, respawn, onNet, G, drones, shots, camera, look, fire, startWave, step, throwGrenade, reload, swapWeapon, setScope, resetGame, getLoadout, curSlot, buildViewmodel, updateViewmodel }; // debug handle
 requestAnimationFrame(loop);

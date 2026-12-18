@@ -130,7 +130,7 @@
   #alignBtn{pointer-events:auto;border:1px solid var(--cy);background:rgba(10,16,24,.75);color:var(--cy);font:800 10px var(--font);font-stretch:condensed;letter-spacing:.15em;padding:3px 8px;text-transform:uppercase}#alignBtn:active{background:rgba(64,224,255,.3)}
   #roi{position:absolute;left:50%;top:50%;border:2px solid #7dffb0;box-shadow:0 0 0 1px rgba(0,0,0,.6);pointer-events:none}
   #roiTxt{position:absolute;left:50%;top:calc(50% + 70px);transform:translateX(-50%);font-size:12px;font-weight:800;letter-spacing:.1em;text-shadow:0 1px 3px #000;white-space:nowrap}
-  #visBtn,#myBeacon,#calBtn,#calRst{pointer-events:auto;border:1px solid var(--acc);background:rgba(10,16,24,.75);color:var(--acc);font:800 10px var(--font);font-stretch:condensed;letter-spacing:.15em;padding:3px 8px;text-transform:uppercase}
+  #visBtn,#myBeacon,#calBtn,#calRst,#blinkBtn{pointer-events:auto;border:1px solid var(--acc);background:rgba(10,16,24,.75);color:var(--acc);font:800 10px var(--font);font-stretch:condensed;letter-spacing:.15em;padding:3px 8px;text-transform:uppercase}
   #team u{display:inline-block;width:8px;height:8px;flex:none;box-shadow:0 0 0 1px rgba(0,0,0,.6)}
   #geoBox{flex-wrap:wrap;max-width:260px}
   #roomTag.hudm{bottom:auto;top:calc(max(10px,env(safe-area-inset-top)) + 110px);left:max(10px,env(safe-area-inset-left))}
@@ -153,7 +153,7 @@
   <div id="dmgwrap" style="position:absolute;inset:0;opacity:0;transition:opacity .9s"><div id="dmgring" style="position:absolute;left:50%;top:50%;width:0;height:0"><b style="position:absolute;left:-12px;top:-150px;width:0;height:0;border-left:12px solid transparent;border-right:12px solid transparent;border-bottom:28px solid #ff2040;filter:drop-shadow(0 0 8px #f02)"></b></div></div>
   <canvas id="radar" width="208" height="208"></canvas>
   <div id="top"><div id="wave">WAVE 1</div><div id="score">0</div><div id="lives"></div></div>
-  <div id="tw"><div id="team"></div><div id="geoBox"><span id="geo"></span><button id="alignBtn">ALIGN</button><button id="dbgBtn">DEBUG</button><button id="visBtn">AIM: BEACON</button><button id="calBtn">CAL COLOR</button><button id="calRst" style="display:none">RESET CAL</button><button id="myBeacon" style="display:none"></button></div></div>
+  <div id="tw"><div id="team"></div><div id="geoBox"><span id="geo"></span><button id="alignBtn">ALIGN</button><button id="dbgBtn">DEBUG</button><button id="visBtn">AIM: BEACON</button><button id="blinkBtn">BLINK: ON</button><button id="calBtn">CAL COLOR</button><button id="calRst" style="display:none">RESET CAL</button><button id="myBeacon" style="display:none"></button></div></div>
   <div id="down"></div>
   <div id="feed"></div>
   <div id="banner"></div>
@@ -242,7 +242,9 @@
     var P=[['RED','#ff2030'],['GREEN','#18e040'],['BLUE','#2a6bff'],['YELLOW','#ffd800']], c=P[+m[1]]||P[0];
     document.addEventListener('DOMContentLoaded',function(){
       var d=document.createElement('div'); d.style.cssText='position:fixed;inset:0;z-index:999;background:'+c[1]+';display:flex;align-items:center;justify-content:center;color:rgba(0,0,0,.55);font:800 14px sans-serif;letter-spacing:.2em;text-align:center;padding:20px;text-transform:uppercase';
-      d.textContent='BEACON '+c[0]+' - wear it screen outward, max brightness - tap to hide this text';
+      var steady=/[?&]steady=1/.test(location.search), on=true;
+      d.textContent='BEACON '+c[0]+(steady?'':' (blinking)')+' - wear it screen outward, max brightness - tap to hide this text';
+      if(!steady){ (function loop(){ on=Math.floor(performance.now()/150)%2===0; d.style.background=on?c[1]:'#000'; requestAnimationFrame(loop); })(); }
       d.addEventListener('click',function(){ d.textContent=''; try{document.documentElement.requestFullscreen&&document.documentElement.requestFullscreen();}catch(e){} try{navigator.wakeLock&&navigator.wakeLock.request('screen');}catch(e){} });
       document.body.appendChild(d);
     });
