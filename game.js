@@ -104,6 +104,54 @@ function updateCamera(dt) {
   if (look.kick > 0) camera.quaternion.multiply(_qk.setFromAxisAngle(new THREE.Vector3(1, 0, 0), look.kick));
 }
 
+/* ------------------------------------------------------------------ */
+/* Real-world alignment: GPS position + compass heading                */
+/* ------------------------------------------------------------------ */
+// The game frame is the gyro's arbitrary start direction. geo.off rotates it to true north:  compass bearing = game yaw + geo.off
+const geo = { fix: null, off: 0, src: 'none', cx: 0, cy: 0, abs: null, manual: false, denied: false, watching: false };
+window.addEventListener('deviceorientationabsolute', (e) => { if (e.alpha != null) geo.abs = e; });
+function startGeo() {
+  if (geo.watching || !navigator.geolocation) { if (!navigator.geolocation) geo.denied = true; return; }
+  geo.watching = true;
+  navigator.geolocation.watchPosition((p) => {
+    const c = p.coords, f = geo.fix;
+    // light smoothing against GPS jitter
+    geo.fix = f && Date.now() - f.t < 5000 ? { lat: f.lat + (c.latitude - f.lat) * 0.5, lon: f.lon + (c.longitude - f.lon) * 0.5, acc: c.accuracy, t: Date.now() } : { lat: c.latitude, lon: c.longitude, acc: c.accuracy, t: Date.now() };
+  }, () => { geo.denied = true; }, { enableHighAccuracy: true, maximumAge: 1000, timeout: 20000 });
+}
+function updateCompass() {
+  if (geo.manual || !look.gyro || !look.data) return;
+  let off = null;
+  const d = look.data;
+  if (geo.abs && !d.absolute) off = -(geo.abs.alpha - d.alpha) * RAD;                   // Android: absolute vs relative alpha
+  else if (d.absolute) off = 0;                                                         // browser already reports north-based alpha
+  else if (typeof d.webkitCompassHeading === 'number' && !(d.webkitCompassAccuracy < 0)) { // iOS
+    const f = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+    if (Math.abs(f.y) < 0.6) off = (d.webkitCompassHeading + screenAngle()) * RAD - Math.atan2(f.x, -f.z);
+  }
+  if (off == null) return;
+  if (geo.src === 'none') { geo.cx = Math.cos(off); geo.cy = Math.sin(off); } else { geo.cx = geo.cx * 0.97 + Math.cos(off) * 0.03; geo.cy = geo.cy * 0.97 + Math.sin(off) * 0.03; }
+  geo.off = Math.atan2(geo.cy, geo.cx); geo.src = 'compass';
+}
+// where a roster entry is, relative to me, in game-frame polar coordinates (null if either GPS or north is unknown)
+function realPos(r) {
+  if (!geo.fix || geo.src === 'none' || r.lat == null || r.lon == null) return null;
+  const e = (r.lon - geo.fix.lon) * RAD * 6371000 * Math.cos(geo.fix.lat * RAD), n = (r.lat - geo.fix.lat) * RAD * 6371000;
+  const d = Math.hypot(e, n);
+  return { az: Math.atan2(e, n) - geo.off, dist: Math.min(80, Math.max(2.5, d)), d };
+}
+// manual fix: point the crosshair at a friend and tap ALIGN -> their GPS bearing becomes "where I'm looking"
+function alignTo() {
+  const me = geo.fix; if (!me) return banner('NO GPS FIX YET');
+  let best = null;
+  for (const r of roster.values()) { if (r.id === net.id || r.lat == null) continue; const e = (r.lon - me.lon) * RAD * Math.cos(me.lat * RAD), n = (r.lat - me.lat) * RAD, d = Math.hypot(e, n) * 6371000; if (d > 6 && (!best || d < best.d)) best = { r, d, b: Math.atan2(e, n) }; }
+  if (!best) return banner('NEED A FRIEND >6 m AWAY');
+  const f = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+  geo.off = best.b - Math.atan2(f.x, -f.z); geo.manual = true; geo.src = 'manual';
+  banner(`ALIGNED TO ${best.r.name}`);
+  updateTeamHud();
+}
+
 // desktop drag-to-look
 let drag = null;
 $('gl').addEventListener('pointerdown', (e) => { if (!look.gyro) drag = { x: e.clientX, y: e.clientY }; });
@@ -729,6 +777,7 @@ function drawRadar() {
   for (const d of drones) plot(d.g.position, d.boss ? '#ff3050' : '#ffa000', d.boss ? 9 : 6);
   for (const s of shots) plot(s.m.position, '#ff8090', 3);
   for (const a of avatars.values()) plot(a.g.position, '#' + colorOf(a.id).toString(16).padStart(6, '0'), 7);
+  if (G.mode === 'coop') for (const r of roster.values()) { if (r.id === net.id || r.elim) continue; const rp = realPos(r); if (rp) plot(new THREE.Vector3(Math.sin(rp.az) * rp.dist, 0, -Math.cos(rp.az) * rp.dist), '#' + colorOf(r.id).toString(16).padStart(6, '0'), 6); }
   c.fillStyle = '#7dffb0'; c.beginPath(); c.arc(R, R, 4, 0, 7); c.fill();
 }
 
@@ -869,6 +918,7 @@ function loop(now) {
   const portrait = window.innerHeight > window.innerWidth && window.innerWidth <= 900;
   if (G.running && !portrait) step(dt);
   updateCamera(dt);
+  updateCompass();
   updateViewmodel(dt);
   if (shake > 0) { camera.position.set(rnd(-1, 1) * shake * 0.08, rnd(-1, 1) * shake * 0.08, 0); shake = Math.max(0, shake - dt * 1.5); } else camera.position.set(0, 0, 0);
   renderer.clear();
@@ -1031,9 +1081,18 @@ function updateAvatars(dt) {
     keep.add(r.id);
     let a = avatars.get(r.id);
     if (!a) { a = buildAvatar(r.id, r.name); avatars.set(r.id, a); scene.add(a.g); }
-    const t = G.time, az = G.yaw0 + (n > 1 ? (k * 2 * Math.PI) / n : 0) + 0.45 * Math.sin(t * 0.35 + a.ph);
-    const dist = 7 + 1.4 * Math.sin(t * 0.5 + a.ph * 2);
-    a.g.position.set(Math.sin(az) * dist, -0.35 + 0.12 * Math.sin(t * 1.7 + a.ph), -Math.cos(az) * dist);
+    const t = G.time, rp = realPos(r);
+    let az, dist, y = -0.35 + 0.12 * Math.sin(t * 1.7 + a.ph);
+    if (rp) {   // real GPS + compass position, smoothed
+      if (a.az == null) { a.az = rp.az; a.dist = rp.dist; }
+      let da = rp.az - a.az; da = Math.atan2(Math.sin(da), Math.cos(da));
+      a.az += da * Math.min(1, dt * 3); a.dist += (rp.dist - a.dist) * Math.min(1, dt * 3);
+      az = a.az; dist = a.dist; y = -0.35; a.real = true;
+    } else {    // no fix: virtual layout in front of / around you
+      az = G.yaw0 + (n > 1 ? (k * 2 * Math.PI) / n : 0) + 0.45 * Math.sin(t * 0.35 + a.ph);
+      dist = 7 + 1.4 * Math.sin(t * 0.5 + a.ph * 2); a.az = null; a.real = false;
+    }
+    a.g.position.set(Math.sin(az) * dist, y, -Math.cos(az) * dist);
     a.g.lookAt(0, a.g.position.y, 0);
     a.flash = Math.max(0, a.flash - dt);
     a.mat.emissiveIntensity = a.flash > 0 ? 0.9 : 0.1;
@@ -1063,7 +1122,7 @@ function pvpKill(by, victim) {
 /* Lives, respawn, squad                                               */
 /* ------------------------------------------------------------------ */
 const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const row = () => ({ id: net.id, name: G.name, lives: G.lives, elim: G.elim, down: !G.alive && !G.elim, dep: true, score: G.score, kills: G.kills });
+const row = () => ({ id: net.id, name: G.name, lives: G.lives, elim: G.elim, down: !G.alive && !G.elim, dep: true, score: G.score, kills: G.kills, lat: geo.fix ? +geo.fix.lat.toFixed(6) : null, lon: geo.fix ? +geo.fix.lon.toFixed(6) : null, acc: geo.fix ? Math.round(geo.fix.accuracy || geo.fix.acc || 0) : null });
 
 function die() {
   G.alive = false; G.firing = false; G.pressed = false; G.reloading = 0; setScope(false);
@@ -1123,6 +1182,15 @@ function updateTeamHud() {
   if (net.mode === 'solo' || roster.size < 1) { tm.innerHTML = ''; } else {
     tm.innerHTML = [...roster.values()].map((r) => `<div class="${r.elim ? 'x' : r.down ? 'd' : ''}${r.id === net.id ? ' me' : ''}"><span>${esc(r.name)}</span><em>${pips(r.lives)}</em><b>${r.elim ? 'OUT' : r.score}</b></div>`).join('');
   }
+  const gl = $('geo');
+  if (net.mode === 'solo') $('geoBox').style.display = 'none';
+  else {
+    $('geoBox').style.display = 'flex';
+    const gps = geo.fix ? `GPS ±${Math.round(geo.fix.acc || 0)}m` : geo.denied ? 'GPS DENIED' : 'GPS…';
+    const north = geo.src === 'compass' ? 'COMPASS' : geo.src === 'manual' ? 'ALIGNED' : 'NO NORTH';
+    gl.textContent = `${gps} · ${north}`;
+    gl.style.color = geo.fix && geo.src !== 'none' ? 'var(--acc)' : 'var(--amb)';
+  }
   const rt = $('roomTag');
   if (net.mode === 'solo') rt.style.display = 'none';
   else { rt.style.display = 'block'; rt.classList.toggle('hudm', $('hud').style.display === 'block'); rt.textContent = `ROOM ${net.code} · ${roster.size || 1} ${roster.size === 1 ? 'PLAYER' : 'PLAYERS'}`; }
@@ -1134,7 +1202,7 @@ function onNet(m, from) {
   switch (m.t) {
     case 'hello': if (host) { roster.set(from, { id: from, name: String(m.name || 'ALLY').slice(0, 10), lives: LIVES, elim: false, down: false, dep: false, score: 0, kills: 0 }); sendTo(from, { t: 'cfg', mode: roomMode }); pushPlayers(); if (G.running) banner(`${String(m.name || 'ALLY').slice(0, 10)} JOINED`); } break;
     case 'ready': if (host) { if (roster.has(from)) { roster.get(from).dep = true; pushPlayers(); } sendTo(from, { t: 'snap', mode: G.mode, wave: G.wave, list: [...roster.values()], drones: drones.map((d) => ({ id: d.id, boss: d.boss, az: d.az, dist: d.dist, tgt: d.tgt, y: d.y, speed: d.speed, ph: d.ph, hp: d.hp, maxhp: d.maxhp })) }); } break;
-    case 'me': if (host && roster.has(from)) { roster.set(from, { id: from, name: roster.get(from).name, lives: m.lives | 0, elim: !!m.elim, down: !!m.down, score: m.score | 0, kills: m.kills | 0, dep: !!roster.get(from).dep }); pushPlayers(); checkAllElim(); } break;
+    case 'me': if (host && roster.has(from)) { roster.set(from, { id: from, name: roster.get(from).name, lives: m.lives | 0, elim: !!m.elim, down: !!m.down, score: m.score | 0, kills: m.kills | 0, dep: !!roster.get(from).dep, lat: typeof m.lat === 'number' ? m.lat : null, lon: typeof m.lon === 'number' ? m.lon : null, acc: m.acc | 0 }); pushPlayers(); checkAllElim(); } break;
     case 'hit': if (host) { const d = drones.find((x) => x.id === m.id); if (d && m.amt > 0 && m.amt < 500) { d.hp -= m.amt; d.flash = 0.12; if (d.hp <= 0) killDrone(d, m.crit, from); } } break;
     case 'sdown': if (host) { const s = shots.find((x) => x.id === m.id); if (s) shotDown(s, true); bcast({ t: 'sgone', id: m.id }, from); } break;
     case 'sgone': { const s = shots.find((x) => x.id === m.id); if (s) shotDown(s, true); break; }
@@ -1241,6 +1309,7 @@ async function begin(mode) {
       }
     } catch (e) { return fail('Multiplayer: ' + ((e && e.message) || (e && e.type) || e)); }
     roster.set(net.id, row());
+    startGeo();
   }
   $('status').textContent = mode === 'host' ? `Room ${net.code} is open — tap the room tag to share it · ${sensors}` : mode === 'client' || net.mode === 'client' ? `Joined room ${net.code} · ${sensors}` : sensors;
   $('start').style.display = 'none';
@@ -1249,6 +1318,7 @@ async function begin(mode) {
   showLoadout();
 }
 $('modeBtn').addEventListener('click', () => { roomMode = roomMode === 'coop' ? 'pvp' : 'coop'; $('modeBtn').textContent = roomMode === 'pvp' ? 'MODE: VERSUS' : 'MODE: CO-OP'; });
+$('alignBtn').addEventListener('click', alignTo);
 $('goBtn').addEventListener('click', () => begin('solo'));
 $('hostBtn').addEventListener('click', () => begin('host'));
 $('joinBtn').addEventListener('click', () => begin('join'));
@@ -1295,5 +1365,5 @@ loadModels().then(() => {
 }).catch((e) => { $('goBtn').disabled = false; $('goBtn').textContent = 'START ANYWAY'; $('status').textContent = 'Asset error: ' + ((e && e.stack) || e); console.error(e); });
 
 window.__audio = { AK, setCtx(c) { ac = c; bus = null; noiseBuf = null; ensureBus(); }, setOff(o) { sfxOff = o; } };
-window.__rw = { avatars, sendRel, avatarHit, net, roster, die, respawn, onNet, G, drones, shots, camera, look, fire, startWave, step, throwGrenade, reload, swapWeapon, setScope, resetGame, getLoadout, curSlot, buildViewmodel, updateViewmodel }; // debug handle
+window.__rw = { geo, realPos, alignTo, avatars, sendRel, avatarHit, net, roster, die, respawn, onNet, G, drones, shots, camera, look, fire, startWave, step, throwGrenade, reload, swapWeapon, setScope, resetGame, getLoadout, curSlot, buildViewmodel, updateViewmodel }; // debug handle
 requestAnimationFrame(loop);

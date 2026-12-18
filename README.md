@@ -33,3 +33,6 @@ in models.js (barrel must end up along +z, up +y).
 
 ### Versus mode
 Host picks **MODE: VERSUS** before CREATE ROOM. No drones: each opponent appears as a virtual soldier (name tag, radar blip) 7 m away, strafing. Head and body hits (and grenades) are checked on the shooter's phone and applied to the victim, who then loses armor/HP; kills score +200. 3 lives each, last one standing wins.
+
+### Real positions (GPS + compass)
+In rooms, each phone shares its GPS position with the room. Opponents (Versus) are drawn where they really are, allies show on the radar in Co-op. North comes from the compass (Android: absolute orientation; iOS: webkitCompassHeading). If the compass is off, **point the crosshair at a friend who is >6 m away and tap ALIGN** — their GPS bearing then calibrates your north. Without a GPS fix, the old virtual layout is used.

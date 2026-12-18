@@ -117,13 +117,16 @@
   #btns{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
   #btns .go{padding:13px 24px;font-size:17px;margin-top:10px}
   #lives{font-size:17px;letter-spacing:.12em;color:var(--red);text-shadow:0 1px 4px #000;line-height:1}#lives i,#team i{font-style:normal;opacity:.25}
-  #team{position:absolute;left:max(10px,env(safe-area-inset-left));top:calc(max(10px,env(safe-area-inset-top)) + 136px);display:flex;flex-direction:column;gap:3px;font-size:11px;font-weight:700;letter-spacing:.1em;text-shadow:0 1px 3px #000}
+  #tw{position:absolute;left:max(10px,env(safe-area-inset-left));top:calc(max(10px,env(safe-area-inset-top)) + 136px);display:flex;flex-direction:column;gap:3px}
+  #team{display:flex;flex-direction:column;gap:3px;font-size:11px;font-weight:700;letter-spacing:.1em;text-shadow:0 1px 3px #000}
   #team>div{display:flex;gap:8px;align-items:center;padding:2px 8px;background:var(--panel);border-left:3px solid var(--cy);min-width:150px}
   #team .me{border-left-color:var(--acc)}#team .d{opacity:.6}#team .x{opacity:.45;border-left-color:#888}
   #team span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#team em{font-style:normal;color:var(--red);letter-spacing:.05em}#team b{min-width:34px;text-align:right}
   #down{display:none;position:absolute;left:0;right:0;top:34%;text-align:center;font-size:44px;font-weight:800;letter-spacing:.3em;color:var(--red);text-shadow:0 2px 14px #000}
   #down small{display:block;font-size:14px;letter-spacing:.25em;color:#fff;margin-top:4px}
   #roomTag{display:none;position:fixed;bottom:3px;left:8px;z-index:8;padding:3px 14px;font-size:11px;font-weight:800;letter-spacing:.22em;background:rgba(10,16,24,.8);border:1px solid var(--cy);color:var(--cy);pointer-events:auto}
+  #geoBox{display:none;align-items:center;gap:6px;font-size:10px;font-weight:700;letter-spacing:.1em;text-shadow:0 1px 3px #000}
+  #alignBtn{pointer-events:auto;border:1px solid var(--cy);background:rgba(10,16,24,.75);color:var(--cy);font:800 10px var(--font);font-stretch:condensed;letter-spacing:.15em;padding:3px 8px;text-transform:uppercase}#alignBtn:active{background:rgba(64,224,255,.3)}
   #roomTag.hudm{bottom:auto;top:calc(max(10px,env(safe-area-inset-top)) + 110px);left:max(10px,env(safe-area-inset-left))}
   #board{margin:6px auto;border-collapse:collapse;font-size:15px;letter-spacing:.1em}#board td{padding:3px 14px;text-align:left}#board tr.me{color:var(--acc)}
   kbd{background:#223;border-radius:4px;padding:1px 6px}
@@ -143,7 +146,7 @@
   <div id="dmgwrap" style="position:absolute;inset:0;opacity:0;transition:opacity .9s"><div id="dmgring" style="position:absolute;left:50%;top:50%;width:0;height:0"><b style="position:absolute;left:-12px;top:-150px;width:0;height:0;border-left:12px solid transparent;border-right:12px solid transparent;border-bottom:28px solid #ff2040;filter:drop-shadow(0 0 8px #f02)"></b></div></div>
   <canvas id="radar" width="208" height="208"></canvas>
   <div id="top"><div id="wave">WAVE 1</div><div id="score">0</div><div id="lives"></div></div>
-  <div id="team"></div>
+  <div id="tw"><div id="team"></div><div id="geoBox"><span id="geo"></span><button id="alignBtn">ALIGN</button></div></div>
   <div id="down"></div>
   <div id="feed"></div>
   <div id="banner"></div>
