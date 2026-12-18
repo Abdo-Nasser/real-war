@@ -1,5 +1,7 @@
 # Real War — AR prototype (web)
 
+**Play (phone, landscape): https://abdo-nasser.github.io/real-war/** — allow camera + motion when asked.
+
     python3 serve.py
 
 Open the printed https://<LAN-IP>:8443 on your phone (same Wi-Fi), accept the certificate warning, tap START, allow camera + motion.
