@@ -1089,6 +1089,25 @@ const vis = { camOk: false, on: localStorage.getItem('rw_vision') !== '0', min: 
 const bcv = document.createElement('canvas'); bcv.width = bcv.height = 64;
 const bctx = bcv.getContext('2d', { willReadFrequently: true });
 const visionOn = () => G.mode === 'pvp' && vis.camOk && vis.on;
+// per-phone colour calibration: every camera sees the beacon colours a bit differently (white balance, bloom)
+let cal = {}; try { cal = JSON.parse(localStorage.getItem('rw_cal') || '{}') || {}; } catch (_) {}
+const prm = (k) => cal[k] || { h: BEACONS[k].h, tol: BEACONS[k].tol, sat: vis.sat, val: vis.val };
+// colour index of an RGB pixel, or -1
+function classify(r, g, b) {
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+  if (mx < 60) return -1;
+  const sat = (mx - mn) / mx, val = mx / 255, dl = mx - mn;
+  if (sat < 0.25) return -1;
+  let h = mx === r ? ((g - b) / dl) % 6 : mx === g ? (b - r) / dl + 2 : (r - g) / dl + 4;
+  h = (h * 60 + 360) % 360;
+  for (let k = 0; k < 4; k++) {
+    const q = prm(k);
+    if (sat < q.sat || val < q.val) continue;
+    let dh = Math.abs(h - q.h); if (dh > 180) dh = 360 - dh;
+    if (dh <= q.tol) return k;
+  }
+  return -1;
+}
 const roiPx = () => Math.round(window.innerHeight * (G.scopeOverlay ? 0.1 : G.scoped ? 0.12 : 0.15));   // search box around the crosshair, in screen px
 // -> fraction (0..1) of the search box showing each beacon colour, or null when there is no camera frame
 function scanBeacons() {
@@ -1099,14 +1118,7 @@ function scanBeacons() {
   const side = Math.max(16, Math.min(vh, vw, roiPx() / sc));
   try { bctx.drawImage(v, (vw - side) / 2, (vh - side) / 2, side, side, 0, 0, 64, 64); } catch (_) { return null; }
   const d = bctx.getImageData(0, 0, 64, 64).data, cnt = [0, 0, 0, 0];
-  for (let i = 0; i < d.length; i += 4) {
-    const r = d[i], g = d[i + 1], b = d[i + 2], mx = Math.max(r, g, b), mn = Math.min(r, g, b);
-    if (mx < vis.val * 255 || mx - mn < vis.sat * mx) continue;       // not bright + saturated
-    const dl = mx - mn;
-    let h = mx === r ? ((g - b) / dl) % 6 : mx === g ? (b - r) / dl + 2 : (r - g) / dl + 4;
-    h = (h * 60 + 360) % 360;
-    for (let k = 0; k < 4; k++) { let dh = Math.abs(h - BEACONS[k].h); if (dh > 180) dh = 360 - dh; if (dh <= BEACONS[k].tol) { cnt[k]++; break; } }
-  }
+  for (let i = 0; i < d.length; i += 4) { const k = classify(d[i], d[i + 1], d[i + 2]); if (k >= 0) cnt[k]++; }
   return cnt.map((c) => c / 4096);
 }
 // which opponent (if any) is under the crosshair right now
@@ -1119,6 +1131,41 @@ function beaconTarget() {
   }
   return best;
 }
+// point the crosshair at a friend's beacon and tap CAL COLOR: learns how THIS camera sees that colour
+function calibrateColor() {
+  const v = $('cam');
+  if (!v || !v.videoWidth || v.readyState < 2) return banner('NO CAMERA FRAME');
+  const vw = v.videoWidth, vh = v.videoHeight, sc = Math.max(window.innerWidth / vw, window.innerHeight / vh) * (zoom || 1);
+  const side = Math.max(16, Math.min(vh, vw, roiPx() / sc));
+  bctx.drawImage(v, (vw - side) / 2, (vh - side) / 2, side, side, 0, 0, 64, 64);
+  const d = bctx.getImageData(0, 0, 64, 64).data, bins = new Float32Array(36), px = [];
+  for (let i = 0; i < d.length; i += 4) {
+    const r = d[i], g = d[i + 1], b = d[i + 2], mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    if (mx < 70 || mx - mn < 0.3 * mx) continue;
+    const dl = mx - mn; let h = mx === r ? ((g - b) / dl) % 6 : mx === g ? (b - r) / dl + 2 : (r - g) / dl + 4; h = (h * 60 + 360) % 360;
+    const sat = dl / mx, val = mx / 255; px.push([h, sat, val]); bins[Math.floor(h / 10) % 36] += sat * val;
+  }
+  let pk = 0; for (let b = 1; b < 36; b++) if (bins[b] + bins[(b + 35) % 36] * 0.5 + bins[(b + 1) % 36] * 0.5 > bins[pk] + bins[(pk + 35) % 36] * 0.5 + bins[(pk + 1) % 36] * 0.5) pk = b;
+  const hc = pk * 10 + 5, near = px.filter(([h]) => { let dh = Math.abs(h - hc); if (dh > 180) dh = 360 - dh; return dh <= 18; });
+  if (near.length < 25) return banner('NO BEACON COLOUR UNDER THE CROSSHAIR');
+  let sx2 = 0, sy2 = 0, ss = 0, sv = 0;
+  for (const [h, sa, va] of near) { sx2 += Math.cos(h * RAD); sy2 += Math.sin(h * RAD); ss += sa; sv += va; }
+  const h = (Math.atan2(sy2, sx2) / RAD + 360) % 360, sa = ss / near.length, va = sv / near.length;
+  // which friend is this? the opponent whose colour is closest to what the camera sees
+  let best = null;
+  for (const r of roster.values()) {
+    if (r.id === net.id || r.bc == null) continue;
+    let dh = Math.abs(h - prm(r.bc).h); if (dh > 180) dh = 360 - dh;
+    if (!best || dh < best.dh) best = { k: r.bc, dh };
+  }
+  if (!best) return banner('NO OPPONENT TO CALIBRATE');
+  cal[best.k] = { h: Math.round(h), tol: 24, sat: Math.max(0.25, +(sa * 0.6).toFixed(2)), val: Math.max(0.25, +(va * 0.6).toFixed(2)) };
+  localStorage.setItem('rw_cal', JSON.stringify(cal));
+  banner(`${BEACONS[best.k].name} CALIBRATED · HUE ${Math.round(h)}°`);
+  $('calRst').style.display = '';
+}
+function resetCal() { cal = {}; localStorage.removeItem('rw_cal'); $('calRst').style.display = 'none'; banner('COLOUR CALIBRATION RESET'); }
+
 // ---- full-frame tracking: where on screen is each friend's beacon? That gives an EXACT bearing (gyro frame) for the radar,
 // and, compared with their GPS bearing, a continuous correction of this phone's compass error (geo.trim).
 const seen = new Map();   // player id -> { az, el, t }
@@ -1134,12 +1181,8 @@ function trackBeacons() {
   const d = tctx.getImageData(0, 0, 160, 90).data;
   const n = [0, 0, 0, 0], sx = [0, 0, 0, 0], sy = [0, 0, 0, 0];
   for (let p = 0, i = 0; i < d.length; i += 4, p++) {
-    const r = d[i], g = d[i + 1], b = d[i + 2], mx = Math.max(r, g, b), mn = Math.min(r, g, b);
-    if (mx < vis.val * 255 || mx - mn < vis.sat * mx) continue;
-    const dl = mx - mn;
-    let h = mx === r ? ((g - b) / dl) % 6 : mx === g ? (b - r) / dl + 2 : (r - g) / dl + 4;
-    h = (h * 60 + 360) % 360;
-    for (let k = 0; k < 4; k++) { let dh = Math.abs(h - BEACONS[k].h); if (dh > 180) dh = 360 - dh; if (dh <= BEACONS[k].tol) { n[k]++; sx[k] += p % 160; sy[k] += (p / 160) | 0; break; } }
+    const k = classify(d[i], d[i + 1], d[i + 2]);
+    if (k >= 0) { n[k]++; sx[k] += p % 160; sy[k] += (p / 160) | 0; }
   }
   const sc = Math.max(W / vw, H / vh) * (zoom || 1);
   camera.updateMatrixWorld();
@@ -1420,7 +1463,7 @@ function updateTeamHud() {
     $('geoBox').style.display = 'flex';
     const gps = geo.fix ? `GPS ±${Math.round(geo.fix.acc || 0)}m` : geo.denied ? 'GPS DENIED' : 'GPS…';
     let north = geo.src === 'compass' ? 'COMPASS' : geo.src === 'manual' ? 'ALIGNED' : 'NO COMPASS';
-    if (visionOn() && geo.calN < 8) north += ' · LOOK AT A FRIEND TO CALIBRATE'; else if (geo.calN >= 8) north += ' + CAMERA ✓';
+    if (visionOn() && geo.calN < 8) north += ` · NO BEACON SEEN YET (${geo.calN}/8) — aim at it, or tap CAL COLOR`; else if (geo.calN >= 8) north += ' + CAMERA ✓';
     gl.textContent = `${gps} · ${north}`;
     gl.style.color = geo.fix && (geo.src !== 'none' || geo.calN >= 8) && !(visionOn() && geo.calN < 8) ? 'var(--acc)' : 'var(--amb)';
   }
@@ -1560,6 +1603,9 @@ $('dbgBtn').addEventListener('click', () => setDbg(!dbgOn));
 const setVis = (v) => { vis.on = v; localStorage.setItem('rw_vision', v ? '1' : '0'); $('visBtn').textContent = v ? 'AIM: BEACON' : 'AIM: GPS'; updateTeamHud(); banner(v ? 'CAMERA BEACON HITS' : 'GPS HITBOX HITS'); };
 $('visBtn').textContent = vis.on ? 'AIM: BEACON' : 'AIM: GPS';
 $('visBtn').addEventListener('click', () => setVis(!vis.on));
+$('calBtn').addEventListener('click', calibrateColor);
+$('calRst').addEventListener('click', resetCal);
+$('calRst').style.display = Object.keys(cal).length ? '' : 'none';
 // share the link a spare phone/screen opens to act as my coloured beacon
 $('myBeacon').addEventListener('click', async () => {
   const url = location.origin + location.pathname + '?beacon=' + (G.bc | 0);
@@ -1613,5 +1659,5 @@ loadModels().then(() => {
 }).catch((e) => { $('goBtn').disabled = false; $('goBtn').textContent = 'START ANYWAY'; $('status').textContent = 'Asset error: ' + ((e && e.stack) || e); console.error(e); });
 
 window.__audio = { AK, setCtx(c) { ac = c; bus = null; noiseBuf = null; ensureBus(); }, setOff(o) { sfxOff = o; } };
-window.__rw = { seen, geo2: geo, trackBeacons, vis, BEACONS, scanBeacons, beaconTarget, setDbg, avatarHitT, geo, realPos, alignTo, avatars, sendRel, avatarHit, net, roster, die, respawn, onNet, G, drones, shots, camera, look, fire, startWave, step, throwGrenade, reload, swapWeapon, setScope, resetGame, getLoadout, curSlot, buildViewmodel, updateViewmodel }; // debug handle
+window.__rw = { calibrateColor, resetCal, cal: () => cal, seen, geo2: geo, trackBeacons, vis, BEACONS, scanBeacons, beaconTarget, setDbg, avatarHitT, geo, realPos, alignTo, avatars, sendRel, avatarHit, net, roster, die, respawn, onNet, G, drones, shots, camera, look, fire, startWave, step, throwGrenade, reload, swapWeapon, setScope, resetGame, getLoadout, curSlot, buildViewmodel, updateViewmodel }; // debug handle
 requestAnimationFrame(loop);

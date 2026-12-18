@@ -53,3 +53,6 @@ Each phone's compass has its own error, which made radar blips wrong on one phon
 
 ### Compass fixes
 North now comes from Android's AbsoluteOrientationSensor when available (falls back to the absolute-orientation event). If a phone has **no** usable compass, the camera calibrates north by itself: look at a friend's beacon (>8 m away) for a few seconds. The squad panel shows `LOOK AT A FRIEND TO CALIBRATE` until about 8 sightings, then `+ CAMERA ✓`. Large compass errors are corrected too, just more slowly.
+
+### CAL COLOR (per-phone colour calibration)
+Cameras differ: one phone may see a friend's GREEN as more yellow, or washed out. Aim the crosshair at the friend's beacon and tap **CAL COLOR**; the phone learns that colour (hue, saturation, brightness) and saves it. **RESET CAL** clears it. If the squad panel keeps saying `NO BEACON SEEN YET`, calibrate on that phone.
