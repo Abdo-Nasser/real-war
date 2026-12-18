@@ -1,0 +1,997 @@
+import * as THREE from 'three';
+import { WEAPONS, SKINS, HELMETS, VESTS } from './weapons.js';
+import { loadModels, failed, makeWeapon, makeEnv, buildDrone, glow, sprite, tex, renderIcon, grenadeModel } from './models.js';
+import { getLoadout, initLoadout, showLoadout } from './loadout.js';
+
+const $ = (id) => document.getElementById(id);
+const RAD = Math.PI / 180;
+const rnd = (a, b) => a + Math.random() * (b - a);
+
+/* ------------------------------------------------------------------ */
+/* Tuning                                                              */
+/* ------------------------------------------------------------------ */
+const CFG = {
+  hp: 100,
+  mag: 30,
+  reserve: 120,
+  fireDelay: 0.11,
+  reloadTime: 1.5,
+  dmg: 25,
+  critMul: 2,
+  critFrac: 0.38,       // core radius as fraction of drone radius
+  grenadeCd: 8,
+  grenadeRadius: 4.5,
+  grenadeDmg: 140,
+  droneHp: 50,
+  bossHp: 700,
+  shotSpeed: 5.2,
+  bossShotSpeed: 4.2,
+  shotDmg: 8,
+  bossShotDmg: 14,
+  radarRange: 16,
+};
+
+/* ------------------------------------------------------------------ */
+/* Renderer / scene                                                    */
+/* ------------------------------------------------------------------ */
+const renderer = new THREE.WebGLRenderer({ canvas: $('gl'), alpha: true, antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setClearColor(0x000000, 0);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(62, 1, 0.05, 120);
+scene.add(camera);
+scene.add(new THREE.AmbientLight(0xffffff, 0.35));
+const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+sun.position.set(3, 6, 2);
+scene.add(sun);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+scene.environment = makeEnv(renderer);
+scene.environmentIntensity = 0.9;
+renderer.autoClear = false;
+// first-person weapons are drawn in their own pass with their own (wider, fixed) camera, so they never clip into the world
+const vmScene = new THREE.Scene();
+const vmCam = new THREE.PerspectiveCamera(58, 1, 0.01, 10);
+vmScene.environment = scene.environment; vmScene.environmentIntensity = 1.0;
+vmScene.add(new THREE.AmbientLight(0xffffff, 0.45));
+const vmSun = new THREE.DirectionalLight(0xffffff, 2.4); vmSun.position.set(1.5, 2.5, 1.5); vmScene.add(vmSun);
+
+let baseFov = 62, zoom = 1;
+function applyFov() { camera.fov = (2 * Math.atan(Math.tan(baseFov * RAD / 2) / zoom)) / RAD; camera.updateProjectionMatrix(); }
+function resize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  baseFov = w > h ? 46 : 62; // vertical FOV; phone cams are narrower in landscape
+  applyFov();
+  vmCam.aspect = w / h; vmCam.fov = w > h ? 58 : 72; vmCam.updateProjectionMatrix();
+}
+window.addEventListener('resize', resize);
+resize();
+
+/* ------------------------------------------------------------------ */
+/* Look controls: gyro on phones, drag on desktop                      */
+/* ------------------------------------------------------------------ */
+const look = { gyro: false, yaw: 0, pitch: 0, data: null, kick: 0 };
+const _q = new THREE.Quaternion(), _q0 = new THREE.Quaternion(), _qk = new THREE.Quaternion();
+const _e = new THREE.Euler();
+const Q1 = new THREE.Quaternion(-Math.SQRT1_2, 0, 0, Math.SQRT1_2);
+const ZEE = new THREE.Vector3(0, 0, 1);
+
+window.addEventListener('deviceorientation', (e) => {
+  if (e.alpha == null || e.beta == null) return;
+  look.data = e;
+  look.gyro = true;
+});
+
+function screenAngle() {
+  if (screen.orientation && typeof screen.orientation.angle === 'number') return screen.orientation.angle;
+  return window.orientation || 0;
+}
+
+function updateCamera(dt) {
+  if (look.gyro && look.data) {
+    _e.set(look.data.beta * RAD, look.data.alpha * RAD, -look.data.gamma * RAD, 'YXZ');
+    _q.setFromEuler(_e);
+    _q.multiply(Q1);
+    _q.multiply(_q0.setFromAxisAngle(ZEE, -screenAngle() * RAD));
+    camera.quaternion.copy(_q);
+  } else {
+    camera.rotation.set(look.pitch, look.yaw, 0, 'YXZ');
+  }
+  look.kick = Math.max(0, look.kick - dt * 0.05);
+  if (look.kick > 0) camera.quaternion.multiply(_qk.setFromAxisAngle(new THREE.Vector3(1, 0, 0), look.kick));
+}
+
+// desktop drag-to-look
+let drag = null;
+$('gl').addEventListener('pointerdown', (e) => { if (!look.gyro) drag = { x: e.clientX, y: e.clientY }; });
+window.addEventListener('pointerup', () => { drag = null; });
+window.addEventListener('pointermove', (e) => {
+  if (!drag || look.gyro) return;
+  look.yaw -= (e.clientX - drag.x) * 0.005;
+  look.pitch = Math.max(-1.4, Math.min(1.4, look.pitch - (e.clientY - drag.y) * 0.005));
+  drag = { x: e.clientX, y: e.clientY };
+});
+
+/* ------------------------------------------------------------------ */
+/* Audio (synth, no assets)                                            */
+/* ------------------------------------------------------------------ */
+let ac = null;
+function initAudio() {
+  try { ac = ac || new (window.AudioContext || window.webkitAudioContext)(); if (ac.state === 'suspended') ac.resume(); ensureBus(); } catch (_) {}
+}
+function tone(type, f0, f1, dur, vol = 0.15) {
+  if (!ac) return;
+  const t = ac.currentTime, o = ac.createOscillator(), g = ac.createGain();
+  o.type = type; o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(Math.max(1, f1), t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g).connect(ac.destination); o.start(t); o.stop(t + dur + 0.02);
+}
+let noiseBuf = null;
+function noise(dur, vol = 0.2, freq = 2000, type = 'lowpass') {
+  if (!ac) return;
+  if (!noiseBuf) {
+    noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+    const d = noiseBuf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  }
+  const t = ac.currentTime, s = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
+  s.buffer = noiseBuf; f.type = type; f.frequency.value = freq;
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  s.connect(f).connect(g).connect(ac.destination); s.start(t); s.stop(t + dur);
+}
+const SFX = {
+  shoot() { noise(0.09, 0.22, 3500, 'highpass'); tone('square', 260, 60, 0.09, 0.12); },
+  hit() { tone('triangle', 900, 500, 0.06, 0.12); },
+  crit() { tone('triangle', 1500, 900, 0.1, 0.16); },
+  kill() { noise(0.35, 0.3, 900); tone('sawtooth', 300, 40, 0.3, 0.12); },
+  boom() { noise(0.8, 0.5, 500); tone('sine', 120, 25, 0.7, 0.4); },
+  hurt() { tone('sawtooth', 140, 50, 0.3, 0.25); noise(0.15, 0.25, 600); },
+  dshoot() { tone('sawtooth', 700, 220, 0.25, 0.08); },
+  reload() { tone('square', 420, 380, 0.05, 0.1); setTimeout(() => tone('square', 300, 280, 0.06, 0.1), 700); },
+  click() { tone('square', 200, 180, 0.03, 0.08); },
+  whoosh() { noise(0.2, 0.12, 1800, 'bandpass'); },
+  wave() { tone('sine', 330, 330, 0.15, 0.15); setTimeout(() => tone('sine', 495, 495, 0.25, 0.15), 160); },
+  down() { tone('sawtooth', 400, 30, 1.2, 0.3); },
+};
+const buzz = (p) => { try { navigator.vibrate && navigator.vibrate(p); } catch (_) {} };
+
+/* ---- AK sound set: layered synthesis through a compressor + a small room reverb (no audio files) ---- */
+let bus = null, rev = null, sfxOff = 0, lastTink = 0;
+function ensureBus() {
+  if (!ac || bus) return;
+  if (!noiseBuf) {
+    noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+    const d = noiseBuf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  }
+  bus = ac.createDynamicsCompressor();                 // keeps full-auto fire from clipping
+  bus.threshold.value = -14; bus.knee.value = 12; bus.ratio.value = 6; bus.attack.value = 0.002; bus.release.value = 0.12;
+  const out = ac.createGain(); out.gain.value = 0.9; bus.connect(out); out.connect(ac.destination);
+  rev = ac.createConvolver();                           // synthetic room impulse: decaying noise
+  const len = Math.floor(ac.sampleRate * 0.55), ir = ac.createBuffer(2, len, ac.sampleRate);
+  for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.6); }
+  rev.buffer = ir;
+  const wet = ac.createGain(); wet.gain.value = 0.7; rev.connect(wet); wet.connect(bus);
+}
+function envGain(t, dur, vol, atk, o) {
+  const g = ac.createGain();
+  g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(vol, t + (atk || 0.001)); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  g.connect(bus);
+  if (o.send) { const sg = ac.createGain(); sg.gain.value = o.send; g.connect(sg); sg.connect(rev); }
+  return g;
+}
+// filtered noise burst. o: hp / lp / bp (+bp2 sweep, q) / send / delay / atk
+function N(dur, vol, o = {}) {
+  if (!ac) return; ensureBus();
+  const t = ac.currentTime + sfxOff + (o.delay || 0);
+  const s = ac.createBufferSource(); s.buffer = noiseBuf; s.loop = true;
+  let node = s;
+  const chain = (type, f, q) => { const b = ac.createBiquadFilter(); b.type = type; b.frequency.setValueAtTime(f, t); if (q) b.Q.value = q; node.connect(b); node = b; return b; };
+  if (o.hp) chain('highpass', o.hp);
+  if (o.lp) chain('lowpass', o.lp);
+  if (o.bp) { const b = chain('bandpass', o.bp, o.q || 1); if (o.bp2) b.frequency.exponentialRampToValueAtTime(o.bp2, t + dur); }
+  node.connect(envGain(t, dur, vol, o.atk, o));
+  s.start(t, Math.random() * 0.8); s.stop(t + dur + 0.03);
+}
+// pitched oscillator with a downward/upward sweep
+function T(type, f0, f1, dur, vol, o = {}) {
+  if (!ac) return; ensureBus();
+  const t = ac.currentTime + sfxOff + (o.delay || 0);
+  const os = ac.createOscillator(); os.type = type;
+  os.frequency.setValueAtTime(f0, t); os.frequency.exponentialRampToValueAtTime(Math.max(1, f1), t + dur);
+  let node = os;
+  if (o.lp) { const b = ac.createBiquadFilter(); b.type = 'lowpass'; b.frequency.value = o.lp; node.connect(b); node = b; }
+  node.connect(envGain(t, dur, vol, o.atk, o));
+  os.start(t); os.stop(t + dur + 0.03);
+}
+const AK = {
+  shot() {
+    const v = rnd(0.94, 1.06);                                          // slight variation so full-auto doesn't sound like a loop
+    N(0.05, 0.55, { hp: 1800 * v, atk: 0.0005 });                       // supersonic crack
+    N(0.16, 0.40, { bp: 1100 * v, bp2: 500, q: 0.7, send: 0.25 });     // body of the report
+    T('sawtooth', 190 * v, 60, 0.14, 0.22, { lp: 900 });                // growl
+    T('sine', 120 * v, 38, 0.20, 0.55);                                 // low thump
+    N(0.55, 0.3, { lp: 900, send: 1.2, delay: 0.01, atk: 0.01 });        // tail into the reverb
+    N(0.012, 0.18, { hp: 3500, delay: 0.028 });                         // bolt-carrier tick
+  },
+  release() { N(0.012, 0.35, { hp: 2500 }); T('triangle', 1700, 900, 0.04, 0.12); N(0.05, 0.12, { bp: 900, q: 2, delay: 0.03 }); },
+  magOut() { N(0.22, 0.22, { bp: 900, bp2: 2600, q: 1.2 }); T('sine', 180, 120, 0.12, 0.15, { delay: 0.1 }); },
+  magDrop() { T('sine', 150, 55, 0.12, 0.45); N(0.08, 0.3, { lp: 500 }); N(0.03, 0.2, { hp: 2000, delay: 0.04 }); },
+  magIn() { N(0.14, 0.2, { bp: 2400, bp2: 900, q: 1 }); },
+  seat() { T('square', 280, 140, 0.03, 0.2); N(0.025, 0.35, { hp: 1500 }); T('sine', 95, 50, 0.12, 0.45, { delay: 0.005 }); },
+  boltPull() { N(0.16, 0.25, { bp: 1800, bp2: 3200, q: 1.5 }); T('square', 220, 150, 0.05, 0.12, { delay: 0.1 }); },
+  boltRelease() { N(0.035, 0.5, { hp: 1200 }); T('square', 330, 110, 0.05, 0.25); T('sine', 75, 40, 0.18, 0.5); N(0.12, 0.12, { bp: 1400, q: 3, delay: 0.02, send: 0.4 }); },
+  draw() { N(0.18, 0.14, { bp: 600, bp2: 1400, q: 0.8 }); N(0.015, 0.3, { hp: 2000, delay: 0.14 }); T('sine', 110, 70, 0.08, 0.2, { delay: 0.15 }); },
+  tink() { T('sine', 3300 * rnd(0.9, 1.1), 3000, 0.09, 0.07); T('sine', 5200, 4800, 0.05, 0.04); },
+};
+
+
+/* ------------------------------------------------------------------ */
+/* Game state                                                          */
+/* ------------------------------------------------------------------ */
+const G = {
+  running: false, alive: false,
+  hp: CFG.hp, armor: 0, maxArmor: 0, headRed: 0, vestRegen: 0, sinceHit: 0,
+  slots: [], cur: 0, scoped: false, scopeOverlay: false, swapT: 0, reloadTotal: 1, burstLeft: 0, burstT: 0, pressed: false,
+  reloading: 0, fireCd: 0, spread: 0,
+  gCd: 0, firing: false,
+  score: 0, wave: 0, best: Number(localStorage.getItem('rw_best') || 0),
+  toSpawn: 0, spawnT: 0, bossPending: false, interT: 0,
+  kills: 0, time: 0,
+};
+const drones = [], shots = [], fx = [], grenades = [], tracers = [];
+
+/* ------------------------------------------------------------------ */
+/* Entities                                                            */
+/* ------------------------------------------------------------------ */
+const matShot = new THREE.MeshBasicMaterial({ color: 0xff3050 });
+const geoShot = new THREE.SphereGeometry(0.13, 10, 10);
+const geoSpark = new THREE.SphereGeometry(1, 8, 8);
+const geoCase = new THREE.CylinderGeometry(0.005, 0.0055, 0.026, 8);
+const matBrass = new THREE.MeshStandardMaterial({ color: 0xd9a441, metalness: 0.9, roughness: 0.3 });
+const matShell = new THREE.MeshStandardMaterial({ color: 0xc0262b, metalness: 0.2, roughness: 0.6 });
+const casings = [];
+
+function spawnDrone(boss) {
+  const r = boss ? 1.15 : 0.45;
+  const hpv = (boss ? CFG.bossHp : CFG.droneHp) * (1 + 0.07 * Math.max(0, G.wave - 1));
+  const b = buildDrone(boss);
+  const az = rnd(0, Math.PI * 2);
+  const d = {
+    g: b.g, r, boss, lensMat: b.lensMat, lensColor: b.lensColor, lensGlow: b.lensGlow, rotors: b.rotors, flashMats: b.flashMats, beacon: b.beacon,
+    hp: hpv, maxhp: hpv,
+    az, dist: rnd(10, 15), tgt: boss ? rnd(7, 9) : rnd(4.8, 8),
+    y: rnd(-0.6, 2.4), speed: rnd(0.18, 0.4) * (Math.random() < 0.5 ? -1 : 1) * (boss ? 0.6 : 1),
+    ph: rnd(0, 6), fireT: rnd(1.8, 4), burst: 0, burstT: 0, flash: 0,
+  };
+  place(d);
+  scene.add(b.g);
+  drones.push(d);
+}
+
+function place(d) {
+  d.g.position.set(Math.sin(d.az) * d.dist, d.y + Math.sin(G.time * 1.3 + d.ph) * 0.35, -Math.cos(d.az) * d.dist);
+  d.g.lookAt(0, 0, 0);
+  d.rotors.forEach((rt, i) => { rt.rotation.y = G.time * 48 * (i % 2 ? -1 : 1); });
+  if (d.g.userData.halo) d.g.userData.halo.rotation.z = G.time * 1.2;
+  d.beacon.visible = Math.floor(G.time * 3 + d.ph) % 2 === 0;
+}
+
+function spawnShot(d) {
+  const m = new THREE.Group();
+  m.add(new THREE.Mesh(geoShot, matShot));
+  const gl = glow(0xff4060, 0.95, 0.95); m.add(gl);
+  m.position.copy(d.g.position);
+  const dir = new THREE.Vector3().copy(m.position).negate().add(new THREE.Vector3(rnd(-0.15, 0.15), rnd(-0.1, 0.1), rnd(-0.15, 0.15))).normalize();
+  const sp = d.boss ? CFG.bossShotSpeed : CFG.shotSpeed;
+  scene.add(m);
+  shots.push({ m, gl, vel: dir.multiplyScalar(sp), dmg: d.boss ? CFG.bossShotDmg : CFG.shotDmg, near: false, from: d.g.position.clone() });
+  addFx(tex.glow, d.lensColor, d.g.position, 0.4, 1.2, 0.25);
+  SFX.dshoot();
+}
+
+function addFx(map, color, p, s0, s1, life, vel = null, grav = 0, op = 1) {
+  const m = sprite(map, color, s0, op);
+  m.position.copy(p); scene.add(m);
+  fx.push({ m, t: 0, life, s0, s1, vel, grav, op });
+}
+
+// glow flash + hot star + shockwave ring + flying sparks
+function burst(pos, color, size, n = 1, life = 0.35) {
+  addFx(tex.glow, color, pos, size * 0.5, size * 1.8, life);
+  addFx(tex.star, 0xffffff, pos, size * 0.35, size * 1.2, life * 0.6);
+  addFx(tex.ring, color, pos, size * 0.2, size * (n > 1 ? 3.4 : 1.6), life * 1.3, null, 0, 0.8);
+  const cnt = n === 1 ? 4 : n * 2;
+  for (let i = 0; i < cnt; i++) {
+    const v = new THREE.Vector3(rnd(-1, 1), rnd(-0.6, 1.2), rnd(-1, 1)).normalize().multiplyScalar(size * rnd(1.2, n === 1 ? 2.5 : 4));
+    addFx(tex.glow, i % 3 === 0 ? 0xffffff : color, pos, Math.max(0.05, size * 0.16), 0, life * rnd(0.8, 1.6), v, 4);
+  }
+}
+
+const beamGeo = new THREE.CylinderGeometry(1, 1, 1, 6, 1, true);
+const UPV = new THREE.Vector3(0, 1, 0);
+function tracer(from, to, color = 0x9dffd0) {
+  const len = from.distanceTo(to);
+  const l = new THREE.Mesh(beamGeo, new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 1, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false }));
+  l.scale.set(0.011, len, 0.011);
+  l.position.copy(from).add(to).multiplyScalar(0.5);
+  l.quaternion.setFromUnitVectors(UPV, to.clone().sub(from).normalize());
+  scene.add(l);
+  tracers.push({ l, t: 0 });
+}
+
+const sharedGeo = new Set([geoShot, geoSpark, beamGeo]);
+function removeFrom(arr, item, obj3d) {
+  const i = arr.indexOf(item); if (i >= 0) arr.splice(i, 1);
+  if (obj3d) {
+    scene.remove(obj3d);
+    obj3d.traverse((o) => {
+      if (o.material && o.material !== matShot && o.material.dispose) o.material.dispose();
+      if (o.geometry && !o.isSprite && !sharedGeo.has(o.geometry)) o.geometry.dispose();
+    });
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Combat                                                              */
+/* ------------------------------------------------------------------ */
+const fwd = new THREE.Vector3(), rgt = new THREE.Vector3(), upv = new THREE.Vector3();
+
+// ray from origin along dir vs sphere centre c radius R -> t or -1
+function raySphere(dir, c, R) {
+  const b = dir.dot(c);
+  if (b <= 0) return -1;
+  const cc = c.dot(c);
+  const disc = b * b - (cc - R * R);
+  if (disc < 0) return -1;
+  return b - Math.sqrt(disc);
+}
+
+const curSlot = () => G.slots[G.cur];
+const curSkin = () => (curSlot() ? curSlot().skin : SKINS.standard);
+const tracerColor = (sk) => (sk.cycle ? new THREE.Color().setHSL((G.time * 0.3) % 1, 0.9, 0.65).getHex() : sk.tracer);
+
+function shootSound(k) {
+  switch (k) {
+    case 'pistol': noise(0.08, 0.2, 3500, 'highpass'); tone('square', 300, 70, 0.08, 0.1); break;
+    case 'smg': noise(0.05, 0.16, 4000, 'highpass'); tone('square', 240, 80, 0.05, 0.08); break;
+    case 'ak': AK.shot(); break;
+    case 'rifle': noise(0.12, 0.28, 2500, 'highpass'); tone('sawtooth', 180, 45, 0.12, 0.14); break;
+    case 'sup': noise(0.06, 0.1, 1800, 'bandpass'); tone('triangle', 200, 70, 0.07, 0.07); break;
+    case 'shotgun': noise(0.3, 0.45, 1200); tone('sine', 110, 30, 0.25, 0.3); break;
+    case 'sniper': noise(0.5, 0.4, 1500); tone('sawtooth', 120, 25, 0.45, 0.25); break;
+    case 'revolver': noise(0.25, 0.35, 1800); tone('square', 150, 40, 0.22, 0.2); break;
+    case 'knife': SFX.whoosh(); break;
+    default: SFX.shoot();
+  }
+}
+
+// a point in viewmodel space -> the point ~dist m in front of the main camera that appears at the same screen position
+const _ndc = new THREE.Vector3();
+function viewToWorld(p, dist = 0.5) {
+  _ndc.copy(p).project(vmCam);
+  camera.updateMatrixWorld();
+  return new THREE.Vector3(_ndc.x, _ndc.y, 0.5).unproject(camera).sub(camera.position).normalize().multiplyScalar(dist);
+}
+function viewPoint(local) {
+  vm.group.updateMatrixWorld(true);
+  return vm.info.pivot.localToWorld(local.clone());
+}
+function muzzlePos() {
+  if (!vm.info) return new THREE.Vector3(0.1, -0.08, -0.5).applyQuaternion(camera.quaternion);
+  return viewToWorld(viewPoint(vm.info.muzzle));
+}
+
+// returns true when the trigger press was consumed
+function fire() {
+  if (!G.alive) return false;
+  const sl = curSlot();
+  if (!sl) return false;
+  const w = sl.w;
+  if (G.reloading > 0 || G.fireCd > 0 || G.swapT > 0) return false;
+  if (w.melee) return slash(w);
+  if (sl.mag <= 0) { SFX.click(); G.fireCd = 0.3; reload(); return true; }
+  sl.mag--; G.fireCd = w.delay;
+  if (w.burst) { G.burstLeft = w.burst - 1; G.burstT = w.burstGap; }
+  shotFx(w);
+  fireRays(w, sl.skin);
+  return true;
+}
+
+function ejectCasing(w) {
+  if (!vm.info) return;
+  const m = new THREE.Mesh(geoCase, w.sound === 'revolver' ? matBrass : matBrass);
+  m.position.copy(viewToWorld(viewPoint(vm.info.eject), 0.45)); scene.add(m);
+  const v = new THREE.Vector3(rnd(0.8, 1.4), rnd(0.9, 1.7), rnd(0.2, 0.9)).applyQuaternion(camera.quaternion);
+  casings.push({ m, vel: v, spin: new THREE.Vector3(rnd(-14, 14), rnd(-14, 14), rnd(-14, 14)), t: 0 });
+}
+
+function shotFx(w) {
+  if (w.sound !== 'revolver') ejectCasing(w);
+  if (vm.info) vm.info.onFire();
+  G.spread = Math.min(1, G.spread + w.spreadAdd);
+  look.kick = Math.min(0.09, look.kick + w.kick * (G.scoped ? 0.5 : 1));
+  shootSound(w.sound); buzz(w.kick > 0.02 ? 25 : 8);
+  flashScreen(0.03 + 0.05 * w.flash);
+  vm.recoil = Math.min(1.5, vm.recoil + 0.5 + w.kick * 20);
+  vm.flash = 0.06;
+}
+
+function fireRays(w, skin) {
+  fwd.set(0, 0, -1).applyQuaternion(camera.quaternion);
+  rgt.set(1, 0, 0).applyQuaternion(camera.quaternion);
+  upv.set(0, 1, 0).applyQuaternion(camera.quaternion);
+  const n = w.pellets || 1;
+  const sp = (w.spread0 + G.spread * 0.035) * (G.scopeOverlay ? 0.25 : G.scoped ? 0.55 : 1);
+  const a = sp + (n > 1 ? w.pelletSpread : 0);
+  const muzzle = muzzlePos();
+  const col = tracerColor(skin);
+  for (let i = 0; i < n; i++) {
+    const dir = fwd.clone().addScaledVector(rgt, rnd(-a, a)).addScaledVector(upv, rnd(-a, a)).normalize();
+    let best = null, bt = 1e9, kind = null;
+    for (const d of drones) {
+      const t = raySphere(dir, d.g.position, d.r * 1.05);
+      if (t > 0 && t < bt) { bt = t; best = d; kind = 'drone'; }
+    }
+    for (const s of shots) {
+      const t = raySphere(dir, s.m.position, 0.32);
+      if (t > 0 && t < bt) { bt = t; best = s; kind = 'shot'; }
+    }
+    const end = dir.clone().multiplyScalar(best ? bt : 40);
+    tracer(muzzle, end, col);
+    if (kind === 'drone') {
+      const c = best.g.position;
+      const perp2 = c.lengthSq() - Math.pow(dir.dot(c), 2);
+      const crit = Math.sqrt(Math.max(0, perp2)) < best.r * CFG.critFrac;
+      const falloff = 1 - (1 - w.minMul) * Math.min(1, bt / w.range);
+      damageDrone(best, w.dmg * falloff * (crit ? CFG.critMul : 1), end, crit);
+    } else if (kind === 'shot') {
+      burst(best.m.position, 0xffb0b8, 0.5, 1, 0.25);
+      removeFrom(shots, best, best.m);
+      G.score += 25; SFX.hit(); hitMarker(false);
+    }
+  }
+}
+
+function extraShot(w, sl) {
+  if (sl.mag <= 0) return;
+  sl.mag--; shotFx(w); fireRays(w, sl.skin);
+}
+
+// melee: parry incoming shots in front of you
+function slash(w) {
+  G.fireCd = w.delay; vm.slash = 1; SFX.whoosh(); buzz(10);
+  fwd.set(0, 0, -1).applyQuaternion(camera.quaternion);
+  let n = 0;
+  for (const s of shots.slice()) {
+    const p = s.m.position;
+    if (p.length() < w.range && p.clone().normalize().dot(fwd) > 0.3) {
+      burst(p, 0xffffff, 0.7, 1, 0.25); removeFrom(shots, s, s.m); G.score += 50; n++;
+    }
+  }
+  if (n) { SFX.crit(); hitMarker(true); }
+  return true;
+}
+
+function dmgNumber(pos, amt, crit) {
+  const v = pos.clone().project(camera);
+  if (v.z > 1) return;
+  const e = document.createElement('div');
+  e.className = 'dn' + (crit ? ' crit' : '');
+  e.textContent = Math.round(amt);
+  e.style.left = ((v.x * 0.5 + 0.5) * window.innerWidth + rnd(-14, 14)) + 'px';
+  e.style.top = ((-v.y * 0.5 + 0.5) * window.innerHeight - 20) + 'px';
+  $('dnums').appendChild(e);
+  setTimeout(() => e.remove(), 800);
+}
+
+function addFeed(html, hs) {
+  const f = $('feed');
+  const e = document.createElement('div');
+  e.className = 'kf' + (hs ? ' hs' : '');
+  e.innerHTML = html;
+  f.appendChild(e);
+  while (f.children.length > 4) f.firstChild.remove();
+  setTimeout(() => e.remove(), 4000);
+}
+
+function damageDrone(d, amt, pos, crit) {
+  d.hp -= amt; d.flash = 0.12;
+  burst(pos, crit ? 0xff5050 : 0xffe080, crit ? 0.5 : 0.3, 1, 0.2);
+  dmgNumber(pos, amt, crit);
+  hitMarker(crit); crit ? SFX.crit() : SFX.hit();
+  G.score += crit ? 20 : 10;
+  if (d.hp <= 0) killDrone(d, crit);
+}
+
+function killDrone(d, crit) {
+  const sk = curSkin();
+  const big = sk.bigKill ? 1.5 : 1;
+  burst(d.g.position, sk.kill || (d.boss ? 0xff4060 : 0xffa030), d.r * 3.4 * big, Math.round((d.boss ? 18 : 8) * big), 0.7);
+  addFx(tex.glow, 0xffffff, d.g.position, d.r * 2, d.r * 7 * big, 0.25);
+  SFX.kill(); buzz(20);
+  G.score += d.boss ? 1000 : 100; G.kills++;
+  const w = curSlot() ? curSlot().w.name : '';
+  addFeed(`<b>${w}</b> ${crit ? '⌖' : '✕'} ${d.boss ? 'GUNSHIP' : 'DRONE'} <em>+${d.boss ? 1000 : 100}</em>`, crit);
+  removeFrom(drones, d, d.g);
+}
+
+function reload() {
+  const sl = curSlot();
+  if (!G.alive || !sl || sl.w.melee || G.reloading > 0 || sl.mag >= sl.w.mag || sl.reserve <= 0) return;
+  setScope(false);
+  G.reloading = G.reloadTotal = sl.w.reload; G.cueIdx = 0;
+  if (!sl.w.reloadCues) SFX.reload();
+  if (sl.w.sound === 'revolver') for (let i = 0; i < sl.w.mag - sl.mag; i++) ejectCasing(sl.w);   // dump the spent cases
+}
+
+function swapWeapon(to) {
+  if (!G.alive || G.slots.length < 2) return;
+  const next = typeof to === 'number' ? to : G.cur ^ 1;
+  if (next === G.cur) return;
+  G.cur = next; G.reloading = 0; G.swapT = 0.35; G.burstLeft = 0; G.fireCd = 0.2;
+  setScope(false); buildViewmodel(); updateWeaponHud();
+  if (curSlot().w.drawSound) AK[curSlot().w.drawSound](); else SFX.click();
+}
+
+function setScope(on) {
+  const sl = curSlot();
+  if (on && (!sl || sl.w.melee || G.reloading > 0 || G.swapT > 0)) return;
+  G.scoped = !!on;
+  G.scopeOverlay = !!(on && sl.w.zoom);          // full scope view only for optic weapons
+  zoom = on ? (sl.w.zoom || sl.w.adsZoom || 1.25) : 1;   // iron-sight ADS gets a mild zoom
+  applyFov();
+  $('cam').style.transform = on ? `scale(${zoom})` : '';
+  $('scope').style.display = G.scopeOverlay ? 'block' : 'none';
+  $('cross').style.display = on ? 'none' : '';
+}
+
+function throwGrenade() {
+  if (!G.alive || G.gCd > 0) return;
+  G.gCd = CFG.grenadeCd;
+  fwd.set(0, 0, -1).applyQuaternion(camera.quaternion);
+  const m = grenadeModel(); m.scale.setScalar(0.5);
+  m.position.set(0.15, -0.2, -0.3).applyQuaternion(camera.quaternion);
+  m.add(glow(0xffb020, 0.4, 0.6));
+  scene.add(m);
+  grenades.push({ m, vel: fwd.clone().multiplyScalar(15).add(new THREE.Vector3(0, 1.5, 0)), t: 0 });
+  SFX.whoosh(); buzz(15);
+}
+
+function explode(pos) {
+  burst(pos, 0xffa040, CFG.grenadeRadius, 1, 0.5);
+  burst(pos, 0xff5020, CFG.grenadeRadius * 0.6, 10, 0.7);
+  SFX.boom(); buzz([40, 30, 80]);
+  shake = 0.5;
+  for (const d of drones.slice()) {
+    const dist = d.g.position.distanceTo(pos);
+    if (dist < CFG.grenadeRadius + d.r) {
+      const f = 1 - Math.min(1, dist / (CFG.grenadeRadius + d.r));
+      damageDrone(d, CFG.grenadeDmg * (0.3 + 0.7 * f), d.g.position, false);
+    }
+  }
+  for (const s of shots.slice()) {
+    if (s.m.position.distanceTo(pos) < CFG.grenadeRadius) { burst(s.m.position, 0xffb0b8, 0.4, 1, 0.2); removeFrom(shots, s, s.m); G.score += 25; }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Waves                                                               */
+/* ------------------------------------------------------------------ */
+function startWave() {
+  G.wave++;
+  G.bossPending = G.wave % 3 === 0;
+  G.toSpawn = Math.min(3 + G.wave, 11) - (G.bossPending ? 2 : 0);
+  G.spawnT = 0.5;
+  banner(G.bossPending ? `WAVE ${G.wave} — BOSS` : `WAVE ${G.wave}`);
+  SFX.wave();
+}
+
+function waveLogic(dt) {
+  if (G.interT > 0) {
+    G.interT -= dt;
+    if (G.interT <= 0) startWave();
+    return;
+  }
+  if (G.toSpawn > 0 || G.bossPending) {
+    G.spawnT -= dt;
+    if (G.spawnT <= 0) {
+      if (G.bossPending && G.toSpawn <= 1) { spawnDrone(true); G.bossPending = false; }
+      else { spawnDrone(false); G.toSpawn--; }
+      G.spawnT = rnd(0.7, 1.4);
+    }
+  } else if (drones.length === 0) {
+    G.hp = Math.min(CFG.hp, G.hp + 20);
+    for (const sl of G.slots) if (!sl.w.melee) sl.reserve += Math.ceil(sl.w.mag * 1.2);
+    G.armor = Math.min(G.maxArmor, G.armor + 15);
+    G.interT = 3.5;
+    banner('WAVE CLEAR  +HP  +AMMO');
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* HUD                                                                 */
+/* ------------------------------------------------------------------ */
+let shake = 0, vigT = 0, hitT = 0, dmgT = 0, bannerT = 0;
+const hud = {
+  hp: $('hp'), armor: $('armor'), ammo: $('ammo'), score: $('score'), wave: $('wave'), gren: $('gren'), gcd: $('gcd'),
+  vig: $('vig'), flash: $('flash'), hit: $('hit'), banner: $('banner'),
+  dmgwrap: $('dmgwrap'), dmgring: $('dmgring'), radar: $('radar').getContext('2d'),
+  cross: [...document.querySelectorAll('#cross i[data-s]')],
+};
+
+let tagT = 0;
+function showTag(t) { const e = $('tag'); e.textContent = t; e.style.opacity = 1; tagT = 0.8; }
+function banner(t) { hud.banner.textContent = t; hud.banner.style.opacity = 1; bannerT = 2.2; }
+function hitMarker(crit) { hud.hit.className = crit ? 'crit' : ''; hud.hit.style.opacity = 1; hitT = 0.15; }
+function flashScreen(a) { hud.flash.style.opacity = a; setTimeout(() => (hud.flash.style.opacity = 0), 30); }
+
+function hurt(amount, fromPos) {
+  const head = Math.random() < 0.28;
+  let dmg = amount;
+  if (head) { dmg = amount * (1 + 0.8 * (1 - G.headRed)); showTag('HEADSHOT'); }
+  else if (G.armor > 0) {
+    const ab = Math.min(G.armor, dmg * 0.66);
+    G.armor -= ab; dmg -= ab;
+    if (G.armor <= 0) showTag('ARMOR BROKEN');
+  }
+  G.hp -= dmg; G.sinceHit = 0; vigT = 0.5;
+  hud.vig.style.boxShadow = 'inset 0 0 120px 40px rgba(255,0,30,.75)';
+  SFX.hurt(); buzz([60, 40, 60]); shake = Math.max(shake, 0.25);
+  if (fromPos) {
+    const rel = relAngle(fromPos);
+    hud.dmgring.style.transform = `rotate(${rel}rad)`;
+    hud.dmgwrap.style.transition = 'none'; hud.dmgwrap.style.opacity = 1;
+    requestAnimationFrame(() => { hud.dmgwrap.style.transition = 'opacity .9s'; hud.dmgwrap.style.opacity = 0; });
+  }
+  if (G.hp <= 0) gameOver();
+}
+
+// angle of world point relative to where the camera looks (0 = ahead, +ve = right), radians
+function relAngle(p) {
+  fwd.set(0, 0, -1).applyQuaternion(camera.quaternion);
+  const a = Math.atan2(p.x, -p.z);
+  const f = Math.atan2(fwd.x, -fwd.z);
+  let r = a - f;
+  while (r > Math.PI) r -= Math.PI * 2;
+  while (r < -Math.PI) r += Math.PI * 2;
+  return r;
+}
+
+function drawRadar() {
+  const c = hud.radar, S = 208, R = S / 2;
+  c.clearRect(0, 0, S, S);
+  c.strokeStyle = 'rgba(125,255,176,.35)'; c.lineWidth = 1;
+  c.beginPath(); c.arc(R, R, R - 2, 0, 7); c.moveTo(R, 2); c.lineTo(R, S - 2); c.moveTo(2, R); c.lineTo(S - 2, R);
+  c.arc(R, R, (R - 2) / 2, 0, 7); c.stroke();
+  const fovH = 2 * Math.atan(Math.tan(camera.fov * RAD / 2) * camera.aspect);
+  c.fillStyle = 'rgba(125,255,176,.15)';
+  c.beginPath(); c.moveTo(R, R); c.arc(R, R, R - 2, -Math.PI / 2 - fovH / 2, -Math.PI / 2 + fovH / 2); c.closePath(); c.fill();
+  const plot = (p, col, sz) => {
+    const rel = relAngle(p), d = Math.min(1, Math.hypot(p.x, p.z) / CFG.radarRange) * (R - 6);
+    c.fillStyle = col; c.beginPath(); c.arc(R + Math.sin(rel) * d, R - Math.cos(rel) * d, sz, 0, 7); c.fill();
+  };
+  for (const d of drones) plot(d.g.position, d.boss ? '#ff3050' : '#ffa000', d.boss ? 9 : 6);
+  for (const s of shots) plot(s.m.position, '#ff8090', 3);
+  c.fillStyle = '#7dffb0'; c.beginPath(); c.arc(R, R, 4, 0, 7); c.fill();
+}
+
+function updateHud(dt) {
+  hud.hp.style.width = Math.max(0, G.hp / CFG.hp * 100) + '%';
+  const sl = curSlot();
+  hud.ammo.innerHTML = !sl ? '' : sl.w.melee ? '—' : G.reloading > 0 ? '<small>RELOADING</small>' : `${sl.mag} <small>/ ${sl.reserve}</small>`;
+  hud.armor.style.width = G.maxArmor ? Math.max(0, G.armor / G.maxArmor * 100) + '%' : '0%';
+  $('armorbar').style.visibility = G.maxArmor ? 'visible' : 'hidden';
+  $('hpnum').textContent = Math.max(0, Math.ceil(G.hp)); $('arnum').textContent = Math.ceil(G.armor);
+  if (tagT > 0) { tagT -= dt; if (tagT <= 0) $('tag').style.opacity = 0; }
+  hud.score.textContent = G.score;
+  hud.wave.textContent = `WAVE ${Math.max(1, G.wave)}`;
+  const gr = G.gCd > 0;
+  hud.gren.textContent = gr ? `GRENADE ${G.gCd.toFixed(0)}s` : 'GRENADE READY';
+  hud.gcd.style.clipPath = `inset(0 0 ${gr ? 100 - (G.gCd / CFG.grenadeCd) * 100 : 100}% 0)`;
+  const off = 8 + G.spread * 26;
+  for (const el of hud.cross) { const [x, y] = el.dataset.s.split(',').map(Number); el.style.transform = `translate(${x * (off - 8)}px,${y * (off - 8)}px)`; }
+  if (vigT > 0) { vigT -= dt; if (vigT <= 0) hud.vig.style.boxShadow = 'inset 0 0 120px 30px rgba(255,0,30,0)'; }
+  if (hitT > 0) { hitT -= dt; if (hitT <= 0) hud.hit.style.opacity = 0; }
+  if (bannerT > 0) { bannerT -= dt; if (bannerT <= 0) hud.banner.style.opacity = 0; }
+  drawRadar();
+}
+
+/* ------------------------------------------------------------------ */
+/* Main loop                                                           */
+/* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
+/* Viewmodel (procedural placeholder for generated art)                */
+/* ------------------------------------------------------------------ */
+const vm = {
+  group: new THREE.Group(), holder: new THREE.Group(), info: null, infos: {},
+  recoil: 0, flash: 0, slash: 0, ads: 0, flashObj: null,
+  light: new THREE.PointLight(0xffb060, 0, 2.5, 1.6),
+  sway: new THREE.Vector2(), prev: new THREE.Vector3(0, 0, -1),
+  hip: new THREE.Vector3(), adsPos: new THREE.Vector3(),
+};
+vm.holder.rotation.y = Math.PI;        // weapon assets have the barrel on +z; view space looks down -z
+vm.group.add(vm.holder);
+vmScene.add(vm.group); vmScene.add(vm.light);
+
+// where the weapon holder sits so that: x-centre / top-of-sights / rear-end land at the configured view-space spots
+function holderPos(info, mode) {
+  const b = info.bounds, v = info.w.view, cx = (b.min.x + b.max.x) / 2;
+  const hip = mode === 'hip';
+  return new THREE.Vector3((hip ? v.hip.x : 0) + cx, (hip ? v.hip.top : (v.ads.top || 0)) - b.max.y, (hip ? v.hip.rear : v.ads.rear) + b.min.z);
+}
+
+function buildViewmodel() {
+  while (vm.holder.children.length) vm.holder.remove(vm.holder.children[0]);
+  if (vm.flashObj) { vm.group.remove(vm.flashObj); vm.flashObj = null; }
+  vm.recoil = 0; vm.slash = 0;
+  const sl = curSlot();
+  if (!sl) { vm.info = null; return; }
+  const w = sl.w, sk = sl.skin;
+  const info = vm.infos[w.id] || (vm.infos[w.id] = makeWeapon(w.id));   // one instance per weapon for the whole session
+  vm.info = info;
+  vm.holder.add(info.pivot);
+  vm.hip = holderPos(info, 'hip'); vm.adsPos = holderPos(info, 'ads');
+  vm.holder.position.copy(vm.hip);
+  vm.light.color.setHex(sk.muzzle);
+  if (w.flash > 0) {
+    const f = new THREE.Group();
+    f.add(glow(sk.muzzle, 0.28 * w.flash, 1));
+    f.add(sprite(tex.star, 0xffffff, 0.2 * w.flash, 1));
+    const streak = sprite(tex.glow, sk.muzzle, 0.5 * w.flash, 0.9); streak.scale.set(0.7 * w.flash, 0.06 * w.flash, 1); f.add(streak);
+    f.visible = false; vm.group.add(f); vm.flashObj = f;
+  }
+}
+
+function updateViewmodel(dt) {
+  const g = vm.group, info = vm.info, sl = curSlot();
+  g.visible = G.running && !G.scopeOverlay && !!info && !!sl;
+  if (!g.visible) { vm.light.intensity = 0; return; }
+  const t = G.time;
+  fwd.set(0, 0, -1).applyQuaternion(camera.quaternion);
+  rgt.set(1, 0, 0).applyQuaternion(camera.quaternion);
+  upv.set(0, 1, 0).applyQuaternion(camera.quaternion);
+  const dx = fwd.clone().sub(vm.prev); vm.prev.copy(fwd);
+  const tx = THREE.MathUtils.clamp(-dx.dot(rgt) * 0.6, -0.03, 0.03), ty = THREE.MathUtils.clamp(-dx.dot(upv) * 0.6, -0.03, 0.03);
+  const k = Math.min(1, dt * 10);
+  vm.sway.x += (tx - vm.sway.x) * k; vm.sway.y += (ty - vm.sway.y) * k;
+  vm.recoil = Math.max(0, vm.recoil - dt * 8);
+  const reloading = G.reloading > 0;
+  info.update(dt, { reloading, reloadLeft: G.reloading, reloadTotal: G.reloadTotal });
+  // only the static weapons tilt/dip during reload; the AKM rig has its own full animation
+  let dip = 0;
+  if (reloading && sl.w.kind !== 'rig') dip = Math.sin((1 - G.reloading / G.reloadTotal) * Math.PI);
+  const sw = Math.max(0, G.swapT / 0.35);
+  vm.ads += ((G.scoped ? 1 : 0) - vm.ads) * Math.min(1, dt * 12);
+  const a = vm.ads, L = THREE.MathUtils.lerp;
+  vm.holder.position.set(
+    L(vm.hip.x + vm.sway.x, vm.adsPos.x + vm.sway.x * 0.2, a),
+    L(vm.hip.y + vm.sway.y + Math.sin(t * 1.6) * 0.0015 - sw * 0.25 - dip * 0.015, vm.adsPos.y, a),
+    L(vm.hip.z + vm.recoil * 0.04, vm.adsPos.z + vm.recoil * 0.025, a),
+  );
+  g.rotation.set(vm.recoil * 0.1 * (1 - a * 0.5) - dip * 0.1, 0, dip * 0.06);
+  // weapons can tilt themselves for the reload (revolver: roll the cylinder toward the shooter)
+  const rp = sl.w.view.reloadPose, pk = info.pose ? info.pose.k : 0;
+  vm.holder.rotation.y = Math.PI + (sl.w.view.hip.yaw || 0) * (1 - a);   // pistols angle inward at the hip, straight when aiming
+  if (rp) { info.pivot.rotation.set(rp.rx * pk, 0, rp.rz * pk); vm.holder.position.y += rp.dy * pk; vm.holder.position.z += rp.dz * pk; }
+  if (vm.flashObj) {
+    vm.flashObj.visible = vm.flash > 0;
+    if (vm.flash > 0) {
+      vm.flash -= dt;
+      const p = viewPoint(info.muzzle); g.worldToLocal(p);
+      vm.flashObj.position.copy(p); vm.flashObj.position.z -= 0.02;
+      vm.flashObj.scale.setScalar(rnd(0.8, 1.3)); vm.flashObj.rotation.z = rnd(0, 3);
+      vm.light.position.copy(vm.flashObj.position);
+    }
+  }
+  vm.light.intensity = vm.flash > 0 ? 6 : 0;
+}
+
+function updateWeaponHud() {
+  const sl = curSlot();
+  if (!sl) return;
+  renderIcon($('wicon').getContext('2d'), sl.w.id, sl.skin.id, 224, 92, 0.35);
+  $('wname').textContent = sl.w.name.toUpperCase();
+  $('wskin').textContent = sl.skin.id === 'standard' ? sl.w.role : `${sl.skin.name} · ${sl.skin.tier}`.toUpperCase();
+  $('bScope').style.display = sl.w.melee ? 'none' : 'flex';
+  $('bScope').querySelector('span').textContent = sl.w.zoom ? 'SCOPE' : 'AIM';
+}
+
+let last = performance.now();
+function loop(now) {
+  requestAnimationFrame(loop);
+  const dt = Math.min(0.1, (now - last) / 1000);
+  last = now;
+  const portrait = window.innerHeight > window.innerWidth && window.innerWidth <= 900;
+  if (G.running && !portrait) step(dt);
+  updateCamera(dt);
+  updateViewmodel(dt);
+  if (shake > 0) { camera.position.set(rnd(-1, 1) * shake * 0.08, rnd(-1, 1) * shake * 0.08, 0); shake = Math.max(0, shake - dt * 1.5); } else camera.position.set(0, 0, 0);
+  renderer.clear();
+  renderer.render(scene, camera);
+  renderer.clearDepth();
+  renderer.render(vmScene, vmCam);
+}
+
+function step(dt) {
+  G.time += dt;
+  if (G.alive) {
+    const sl = curSlot(), w = sl.w;
+    G.fireCd = Math.max(0, G.fireCd - dt);
+    G.gCd = Math.max(0, G.gCd - dt);
+    G.swapT = Math.max(0, G.swapT - dt);
+    G.spread = Math.max(0, G.spread - dt * (G.scoped ? 2.5 : 1.4));
+    G.sinceHit += dt;
+    if (G.vestRegen && G.sinceHit > 4 && G.armor < G.maxArmor) G.armor = Math.min(G.maxArmor, G.armor + G.vestRegen * dt);
+    if (G.reloading > 0) {
+      G.reloading -= dt;
+      if (w.reloadCues) {                                    // sounds synced to the reload animation
+        const pr = 1 - Math.max(0, G.reloading) / G.reloadTotal;
+        while (G.cueIdx < w.reloadCues.length && pr >= w.reloadCues[G.cueIdx].p) AK[w.reloadCues[G.cueIdx++].s]();
+      }
+      if (G.reloading <= 0) { const n = Math.min(w.mag - sl.mag, sl.reserve); sl.mag += n; sl.reserve -= n; G.reloading = 0; }
+    }
+    if (G.burstLeft > 0) { G.burstT -= dt; if (G.burstT <= 0) { G.burstLeft--; G.burstT = w.burstGap; extraShot(w, sl); } }
+    if (G.firing && (w.auto || G.pressed)) { if (fire()) G.pressed = false; }
+    waveLogic(dt);
+  }
+
+  for (const d of drones.slice()) {
+    d.az += d.speed * dt;
+    d.dist += (d.tgt - d.dist) * Math.min(1, dt * 0.5);
+    place(d);
+    if (d.flash > 0) { d.flash -= dt; for (const m of d.flashMats) m.emissive.setHex(0x777777); } else for (const m of d.flashMats) m.emissive.setHex(0x000000);
+    if (!G.alive) continue;
+    d.fireT -= dt;
+    const tele = d.fireT < 0.7 && d.fireT > 0;
+    d.lensMat.color.setHex(tele && Math.floor(G.time * 14) % 2 ? 0xffffff : d.lensColor);
+    d.lensGlow.scale.setScalar(tele ? 0.9 + Math.sin(G.time * 40) * 0.2 : 0.55);
+    if (d.fireT <= 0) {
+      if (d.boss) {
+        if (d.burst === 0) d.burst = 3;
+        d.burstT -= dt;
+        if (d.burstT <= 0) { spawnShot(d); d.burst--; d.burstT = 0.28; if (d.burst === 0) d.fireT = rnd(2.2, 3.4); }
+      } else { spawnShot(d); d.fireT = rnd(2.2, 4.2) - Math.min(1.2, G.wave * 0.08); }
+    }
+  }
+
+  for (const s of shots.slice()) {
+    s.m.position.addScaledVector(s.vel, dt);
+    s.gl.scale.setScalar(0.85 + Math.sin(G.time * 25) * 0.15);
+    const dist = s.m.position.length();
+    if (!s.near && dist < 1.6) { s.near = true; SFX.whoosh(); }
+    if (dist < 0.4) {
+      removeFrom(shots, s, s.m);
+      if (G.alive) hurt(s.dmg, s.from);
+    }
+  }
+
+  for (const g of grenades.slice()) {
+    g.t += dt; g.vel.y -= 6 * dt; g.m.position.addScaledVector(g.vel, dt); g.m.rotation.x += dt * 9;
+    let hit = g.t > 1.4 || g.m.position.y < -1.8;
+    if (!hit) for (const d of drones) if (d.g.position.distanceTo(g.m.position) < d.r + 0.15) { hit = true; break; }
+    if (hit) { const p = g.m.position.clone(); removeFrom(grenades, g, g.m); explode(p); }
+  }
+
+  for (const c of casings.slice()) {
+    c.t += dt; c.vel.y -= 9.8 * dt;
+    c.m.position.addScaledVector(c.vel, dt);
+    c.m.rotation.x += c.spin.x * dt; c.m.rotation.y += c.spin.y * dt; c.m.rotation.z += c.spin.z * dt;
+    if (c.m.position.y < -1.7) { if (!c.hit && G.time - lastTink > 0.06) { c.hit = true; lastTink = G.time; AK.tink(); } c.m.position.y = -1.7; c.vel.y *= -0.35; c.vel.x *= 0.6; c.vel.z *= 0.6; c.spin.multiplyScalar(0.5); }
+    if (c.t > 1.5) { scene.remove(c.m); casings.splice(casings.indexOf(c), 1); }
+  }
+  for (const f of fx.slice()) {
+    f.t += dt; const k = f.t / f.life;
+    if (k >= 1) { removeFrom(fx, f, f.m); continue; }
+    f.m.scale.setScalar(Math.max(0.001, f.s0 + (f.s1 - f.s0) * k));
+    f.m.material.opacity = f.op * (1 - k);
+    if (f.vel) { f.m.position.addScaledVector(f.vel, dt); f.vel.y -= f.grav * dt; }
+  }
+  for (const t of tracers.slice()) {
+    t.t += dt; t.l.material.opacity = Math.max(0, 1 - t.t / 0.1);
+    t.l.scale.x = t.l.scale.z = 0.011 * (1 - t.t / 0.14);
+    if (t.t > 0.1) removeFrom(tracers, t, t.l);
+  }
+  updateHud(dt);
+}
+
+/* ------------------------------------------------------------------ */
+/* Start / end                                                         */
+/* ------------------------------------------------------------------ */
+function resetGame() {
+  for (const arr of [drones, shots, fx, grenades, tracers]) for (const o of arr.slice()) removeFrom(arr, o, o.g || o.m || o.l);
+  for (const c of casings.splice(0)) scene.remove(c.m);
+  const lo = getLoadout();
+  const mk = (id) => { const w = WEAPONS[id]; return { w, skin: SKINS.standard, mag: w.mag, reserve: w.reserve }; };
+  const vest = VESTS[lo.vest], helm = HELMETS[lo.helmet];
+  Object.assign(G, {
+    hp: CFG.hp, armor: vest.armor, maxArmor: vest.armor, vestRegen: vest.regen || 0, headRed: helm.red, sinceHit: 0,
+    slots: [mk(lo.primary), mk(lo.secondary)], cur: 0, scoped: false, swapT: 0, burstLeft: 0,
+    reloading: 0, fireCd: 0, spread: 0, gCd: 0, firing: false, pressed: false,
+    score: 0, wave: 0, toSpawn: 0, bossPending: false, interT: 1.5, kills: 0, alive: true, running: true,
+  });
+  setScope(false); buildViewmodel(); updateWeaponHud();
+  banner('GET READY');
+}
+
+function gameOver() {
+  G.alive = false; G.firing = false; SFX.down(); buzz([200, 80, 300]);
+  const newBest = G.score > G.best;
+  if (newBest) { G.best = G.score; localStorage.setItem('rw_best', String(G.best)); }
+  $('overTxt').innerHTML = `Score <b>${G.score}</b>${newBest ? ' — NEW BEST!' : ` · Best ${G.best}`}<br>Reached wave ${G.wave} · ${G.kills} drones destroyed`;
+  setTimeout(() => { $('over').style.display = 'flex'; }, 1200);
+}
+
+async function startCamera() {
+  const v = $('cam');
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return 'no camera API (need HTTPS)';
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+    v.srcObject = s; await v.play(); return 'ok';
+  } catch (e) { return 'camera blocked: ' + (e.name || e); }
+}
+
+async function requestMotion() {
+  try {
+    if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+      const r = await DeviceOrientationEvent.requestPermission();
+      return r === 'granted';
+    }
+  } catch (_) { return false; }
+  return true;
+}
+
+$('goBtn').addEventListener('click', async () => {
+  initAudio();
+  $('status').textContent = 'Requesting sensors…';
+  const within = (p, ms, fallback) => Promise.race([Promise.resolve(p).catch(() => fallback), new Promise((r) => setTimeout(() => r(fallback), ms))]);
+  const motion = await within(requestMotion(), 8000, false);   // must be first await after the tap (iOS)
+  const cam = await within(startCamera(), 8000, 'camera timed out');
+  // non-critical extras: never block the game on these
+  try { document.documentElement.requestFullscreen && document.documentElement.requestFullscreen().catch(() => {}); } catch (_) {}
+  // Android Chrome: lock to landscape (needs fullscreen). iOS can't lock; the #rotate overlay handles it.
+  try { await within(screen.orientation && screen.orientation.lock ? screen.orientation.lock('landscape') : null, 1500, null); } catch (_) {}
+  try { navigator.wakeLock && navigator.wakeLock.request('screen').catch(() => {}); } catch (_) {}
+  await new Promise((r) => setTimeout(r, 400)); // let first deviceorientation event land
+  $('status').textContent = `camera: ${cam} · gyro: ${look.gyro ? 'ok' : motion ? 'none (drag to look)' : 'denied'}`;
+  $('start').style.display = 'none';
+  resize();
+  showLoadout();
+});
+initLoadout(() => { initAudio(); $('hud').style.display = 'block'; resize(); resetGame(); });
+$('againBtn').addEventListener('click', () => { initAudio(); $('over').style.display = 'none'; resetGame(); });
+$('loBtn').addEventListener('click', () => { $('over').style.display = 'none'; $('hud').style.display = 'none'; G.running = false; showLoadout(); });
+
+/* buttons */
+const hold = (el, on, off) => {
+  el.addEventListener('pointerdown', (e) => { e.preventDefault(); el.classList.add('on'); on(); });
+  for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) el.addEventListener(ev, () => { el.classList.remove('on'); off && off(); });
+};
+hold($('bFire'), () => { G.firing = true; G.pressed = true; }, () => { G.firing = false; G.pressed = false; });
+hold($('bSwap'), () => swapWeapon());
+hold($('bScope'), () => setScope(!G.scoped));
+hold($('bGren'), throwGrenade);
+hold($('bRel'), reload);
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space') { if (!e.repeat) G.pressed = true; G.firing = true; e.preventDefault(); }
+  if (e.code === 'KeyQ') swapWeapon();
+  if (e.code === 'Digit1') swapWeapon(0);
+  if (e.code === 'Digit2') swapWeapon(1);
+  if (e.code === 'KeyZ') setScope(!G.scoped);
+  if (e.code === 'KeyR') reload();
+  if (e.code === 'KeyG') throwGrenade();
+});
+window.addEventListener('keyup', (e) => { if (e.code === 'Space') { G.firing = false; G.pressed = false; } });
+document.addEventListener('contextmenu', (e) => e.preventDefault());
+
+$('goBtn').disabled = true;
+loadModels().then(() => {
+  $('goBtn').disabled = false; $('goBtn').textContent = 'START';
+  if (failed.length) $('status').textContent = 'Some models failed to load (using simple shapes): ' + failed.join(' | ');
+}).catch((e) => { $('goBtn').disabled = false; $('goBtn').textContent = 'START ANYWAY'; $('status').textContent = 'Asset error: ' + ((e && e.stack) || e); console.error(e); });
+
+window.__audio = { AK, setCtx(c) { ac = c; bus = null; noiseBuf = null; ensureBus(); }, setOff(o) { sfxOff = o; } };
+window.__rw = { G, drones, shots, camera, look, fire, startWave, step, throwGrenade, reload, swapWeapon, setScope, resetGame, getLoadout, curSlot, buildViewmodel, updateViewmodel }; // debug handle
+requestAnimationFrame(loop);

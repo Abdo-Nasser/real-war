@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Real War — AR Prototype</title>
+<script type="importmap">{"imports":{"three":"./vendor/three.module.js","three/addons/":"./vendor/addons/"}}</script>
+<style>
+  :root{--bg:#0B0F14;--panel:rgba(10,16,24,.62);--line:rgba(255,255,255,.18);--acc:#7dffb0;--red:#ff4655;--cy:#40e0ff;--amb:#ffb020;--font:"Bahnschrift","Rajdhani","Barlow Condensed","Arial Narrow","Roboto Condensed",system-ui,sans-serif}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+  html,body{margin:0;height:100%;overflow:hidden;background:var(--bg);color:#e8f0f7;font-family:var(--font);font-stretch:condensed;text-transform:uppercase;touch-action:none}
+  #cam{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;background:radial-gradient(circle at 50% 40%,#1a2733,#05080c);transform-origin:50% 50%}
+  #gl{position:fixed;inset:0;width:100%;height:100%;display:block}
+  #hud{position:fixed;inset:0;pointer-events:none;display:none}
+  #vig{position:fixed;inset:0;pointer-events:none;box-shadow:inset 0 0 120px 30px rgba(255,0,30,0);transition:box-shadow .25s}
+  #flash{position:fixed;inset:0;pointer-events:none;background:#fff;opacity:0}
+  #scope{position:fixed;inset:0;pointer-events:none;display:none;background:radial-gradient(circle at 50% 50%,transparent 0,transparent 32vh,rgba(0,0,0,.94) 33.2vh,#000 36vh)}
+
+  /* crosshair */
+  #cross{position:absolute;left:50%;top:50%;width:0;height:0}
+  #cross i{position:absolute;background:#eafffa;box-shadow:0 0 0 1px rgba(0,0,0,.65)}
+  #cross .h{height:2px;width:9px}#cross .v{width:2px;height:9px}
+  #cross .dot{width:2px;height:2px;left:-1px;top:-1px}
+  #hit{position:absolute;left:50%;top:50%;width:30px;height:30px;margin:-15px 0 0 -15px;opacity:0;transition:opacity .15s}
+  #hit:before,#hit:after{content:"";position:absolute;left:50%;top:-3px;width:2px;height:36px;background:#fff;transform:rotate(45deg);box-shadow:0 0 6px #fff}
+  #hit:after{transform:rotate(-45deg)}#hit.crit:before,#hit.crit:after{background:var(--red);box-shadow:0 0 8px var(--red)}
+
+  /* top */
+  #top{position:absolute;top:max(8px,env(safe-area-inset-top));left:0;right:0;display:flex;flex-direction:column;align-items:center;text-shadow:0 1px 4px #000}
+  #wave{padding:3px 22px;font-weight:700;letter-spacing:.3em;font-size:12px;color:#06120c;background:var(--acc);clip-path:polygon(10px 0,100% 0,calc(100% - 10px) 100%,0 100%)}
+  #score{font-size:30px;font-weight:800;line-height:1.05;letter-spacing:.06em}
+  #banner{position:absolute;top:26%;left:0;right:0;text-align:center;font-size:34px;font-weight:800;letter-spacing:.25em;text-shadow:0 2px 12px #000,0 0 24px rgba(125,255,176,.5);opacity:0;transition:opacity .4s}
+  #tag{position:absolute;left:0;right:0;top:58%;text-align:center;font-weight:800;font-size:18px;letter-spacing:.3em;color:var(--red);text-shadow:0 2px 8px #000;opacity:0;transition:opacity .2s}
+
+  /* radar */
+  #radar{position:absolute;left:max(10px,env(safe-area-inset-left));top:max(10px,env(safe-area-inset-top));width:100px;height:100px;border-radius:50%;background:radial-gradient(circle,rgba(5,25,15,.6),rgba(5,15,12,.35));border:1px solid rgba(125,255,176,.55);box-shadow:0 0 14px rgba(125,255,176,.25),inset 0 0 18px rgba(125,255,176,.12)}
+
+  /* kill feed + damage numbers */
+  #feed{position:absolute;top:max(10px,env(safe-area-inset-top));right:max(12px,env(safe-area-inset-right));display:flex;flex-direction:column;align-items:flex-end;gap:4px}
+  .kf{display:flex;gap:8px;align-items:center;padding:3px 10px;font-size:12px;font-weight:700;letter-spacing:.12em;background:var(--panel);border-right:3px solid var(--cy);clip-path:polygon(8px 0,100% 0,100% 100%,0 100%);animation:kfin .2s ease-out}
+  .kf.hs{border-right-color:var(--red)}.kf b{color:var(--amb)}.kf em{font-style:normal;opacity:.7}
+  @keyframes kfin{from{transform:translateX(30px);opacity:0}}
+  #dnums{position:fixed;inset:0;pointer-events:none;overflow:hidden}
+  .dn{position:absolute;font-weight:800;font-size:18px;color:#fff;text-shadow:0 0 4px #000,0 2px 6px #000;transform:translate(-50%,-50%);animation:dn .8s ease-out forwards}
+  .dn.crit{color:var(--red);font-size:26px}
+  @keyframes dn{to{transform:translate(-50%,-190%);opacity:0}}
+
+  /* player panel */
+  #bl{position:absolute;left:max(12px,env(safe-area-inset-left));bottom:max(14px,env(safe-area-inset-bottom));width:min(44%,330px);text-shadow:0 1px 4px #000}
+  #wpn{display:flex;align-items:center;gap:10px;padding:6px 12px 6px 8px;margin-bottom:8px;background:var(--panel);border-left:3px solid var(--acc);clip-path:polygon(0 0,calc(100% - 14px) 0,100% 14px,100% 100%,0 100%)}
+  #wicon{width:112px;height:46px;flex:none}
+  #winfo{flex:1;min-width:0}
+  #wname{font-weight:800;font-size:13px;letter-spacing:.12em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #wskin{font-size:10px;opacity:.65;letter-spacing:.14em}
+  #ammo{font-size:30px;font-weight:800;line-height:1;text-align:right;letter-spacing:.02em}#ammo small{font-size:14px;opacity:.65;font-weight:600}
+  .stat2{display:flex;align-items:center;gap:8px;margin-top:4px}
+  .stat2 svg{width:18px;height:18px;flex:none;fill:none;stroke:#fff;stroke-width:2;opacity:.9}
+  .stat2 .bar{flex:1;height:9px;background:rgba(0,0,0,.55);border:1px solid var(--line);clip-path:polygon(4px 0,100% 0,calc(100% - 4px) 100%,0 100%);overflow:hidden}
+  .stat2 .bar>div{height:100%;width:100%;transition:width .2s}
+  #armor{background:linear-gradient(90deg,#2b7bff,#40e0ff)}#hp{background:linear-gradient(90deg,#ff4655,#7dffb0 75%)}
+  .stat2 b{width:34px;text-align:right;font-size:18px;font-weight:800}
+  #gren{font-size:11px;letter-spacing:.2em;opacity:.8;margin-top:5px}
+
+  /* action buttons */
+  .btn{position:absolute;pointer-events:auto;border-radius:50%;border:2px solid rgba(255,255,255,.6);background:rgba(8,14,20,.55);color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;font-weight:800;letter-spacing:.1em;backdrop-filter:blur(4px);box-shadow:0 0 14px rgba(0,0,0,.4)}
+  .btn svg{width:46%;height:46%;fill:none;stroke:#fff;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  .btn span{font-size:9px;opacity:.8;margin-top:1px}
+  .btn:active,.btn.on{background:rgba(125,255,176,.35);border-color:var(--acc);box-shadow:0 0 18px rgba(125,255,176,.5)}
+  #bFire{right:max(18px,env(safe-area-inset-right));bottom:max(20px,env(safe-area-inset-bottom));width:108px;height:108px;border-color:var(--red);background:rgba(255,70,85,.2)}
+  #bFire.on{background:rgba(255,70,85,.55);border-color:#fff;box-shadow:0 0 22px rgba(255,70,85,.7)}
+  #bGren{right:max(138px,calc(env(safe-area-inset-right) + 128px));bottom:max(26px,env(safe-area-inset-bottom));width:66px;height:66px;border-color:var(--amb);overflow:hidden}
+  #bRel{right:max(36px,calc(env(safe-area-inset-right) + 26px));bottom:max(140px,calc(env(safe-area-inset-bottom) + 130px));width:60px;height:60px;border-color:var(--cy)}
+  #bSwap{right:max(112px,calc(env(safe-area-inset-right) + 102px));bottom:max(106px,calc(env(safe-area-inset-bottom) + 98px));width:54px;height:54px}
+  #bScope{right:max(178px,calc(env(safe-area-inset-right) + 168px));bottom:max(106px,calc(env(safe-area-inset-bottom) + 98px));width:54px;height:54px;display:none;border-color:var(--cy)}
+  #gcd{position:absolute;inset:0;border-radius:50%;background:rgba(0,0,0,.6);clip-path:inset(0 0 100% 0)}
+
+  /* screens */
+  .screen{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px;background:rgba(3,6,10,.9);z-index:5}
+  .screen h1{margin:0 0 4px;font-size:44px;letter-spacing:.22em;font-weight:800}
+  .screen h1 span{color:var(--red)}
+  .screen p{max-width:460px;line-height:1.4;opacity:.85;margin:8px 0;text-transform:none;font-stretch:normal;letter-spacing:.02em}
+  .go{margin-top:16px;padding:14px 46px;border:0;color:#06120c;background:var(--acc);font:800 20px var(--font);font-stretch:condensed;letter-spacing:.2em;text-transform:uppercase;clip-path:polygon(14px 0,100% 0,calc(100% - 14px) 100%,0 100%)}
+  .go.alt{background:var(--cy)}
+  .go[disabled]{opacity:.4;background:#778}
+  #status{font-size:12px;opacity:.7;margin-top:14px;min-height:16px}
+  #over{display:none}
+  #rotate{display:none;position:fixed;inset:0;z-index:20;background:#05080c;flex-direction:column;align-items:center;justify-content:center;text-align:center}
+  @media (orientation:portrait) and (max-width:900px){#rotate{display:flex}}
+  @media (orientation:landscape) and (max-height:500px){.screen h1{font-size:30px}.screen p{margin:4px 0;font-size:13px}.go{margin-top:8px;padding:10px 34px;font-size:17px}}
+
+  /* loadout */
+  #lo{display:flex;gap:14px;width:100%;max-width:920px;height:min(92vh,420px);text-align:left}
+  #loL{flex:1.1;min-width:0;display:flex;flex-direction:column}
+  #loR{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:space-between}
+  #loTabs{display:flex;gap:6px;margin-bottom:8px}
+  #loTabs button,.chip{border:1px solid #27323f;background:#131a22;color:#cfd9e3;padding:8px 10px;font:700 12px var(--font);font-stretch:condensed;text-transform:uppercase;letter-spacing:.12em;flex:1;clip-path:polygon(6px 0,100% 0,calc(100% - 6px) 100%,0 100%)}
+  #loTabs button.on,.chip.on{border-color:var(--acc);background:rgba(125,255,176,.16);color:var(--acc)}
+  #loList{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:6px;padding-right:4px;-webkit-overflow-scrolling:touch;touch-action:pan-y}
+  .wcard{display:flex;align-items:center;gap:10px;padding:4px 12px 4px 4px;border:1px solid #27323f;background:linear-gradient(90deg,#16202b,#101820);color:#e6eef5;font-family:var(--font);font-stretch:condensed;text-transform:uppercase;clip-path:polygon(0 0,calc(100% - 10px) 0,100% 10px,100% 100%,0 100%)}
+  .wcard.on{border-color:var(--acc);background:linear-gradient(90deg,rgba(125,255,176,.18),#101820)}
+  .wcard canvas{width:108px;height:44px;flex:none}
+  .wcard b{display:block;font-size:14px;letter-spacing:.1em}.wcard small{opacity:.65;font-size:11px;letter-spacing:.1em}
+  .wcard .cost{margin-left:auto;font-weight:800;color:var(--amb);font-size:14px}
+  .grp{font-size:11px;letter-spacing:.25em;opacity:.6;margin:8px 0 4px}
+  .row{display:flex;gap:6px;flex-wrap:wrap}.row .chip{flex:1 1 30%;text-align:center;padding:7px 4px;font-size:11px}
+  .chip small{display:block;opacity:.7;font-weight:600;letter-spacing:.05em}
+  #loPrev{width:100%;height:auto;background:radial-gradient(circle at 50% 40%,#1f2d3b,#0b0f14);border:1px solid #27323f}
+  #loName{font-weight:800;font-size:22px;letter-spacing:.14em}#loRole{opacity:.7;font-size:12px;letter-spacing:.1em}
+  .stat{display:flex;align-items:center;gap:8px;font-size:11px;margin:3px 0;letter-spacing:.1em}.stat span{width:62px;opacity:.75}.stat i{display:block;height:5px;background:var(--acc)}.stat div{flex:1;background:#1a232d}
+  #loBud{font-size:12px;letter-spacing:.14em;display:flex;justify-content:space-between;margin-bottom:4px}#loBar{height:7px;background:#1a232d;overflow:hidden}#loBar i{display:block;height:100%;background:var(--amb)}
+  #loGo{margin-top:8px;padding:12px;width:100%}#loGo[disabled]{background:#6a2a30;color:#ffb0b8}
+  kbd{background:#223;border-radius:4px;padding:1px 6px}
+</style>
+</head>
+<body>
+<video id="cam" playsinline muted autoplay></video>
+<canvas id="gl"></canvas>
+<div id="scope"><svg viewBox="-100 -100 200 200" preserveAspectRatio="xMidYMid meet" style="position:absolute;left:50%;top:50%;width:66vh;height:66vh;transform:translate(-50%,-50%)"><circle r="98" fill="none" stroke="rgba(0,0,0,.9)" stroke-width="4"/><g stroke="rgba(10,10,10,.85)" stroke-width=".8"><path d="M-98 0H-12M12 0H98M0 -98V-12M0 12V98"/></g><g stroke="rgba(10,10,10,.95)" stroke-width="2.2"><path d="M-98 0H-55M55 0H98M0 -98V-55M0 55V98"/></g><g fill="rgba(10,10,10,.8)"><circle cx="-24" cy="0" r="1.1"/><circle cx="-36" cy="0" r="1.1"/><circle cx="24" cy="0" r="1.1"/><circle cx="36" cy="0" r="1.1"/><circle cx="0" cy="24" r="1.1"/><circle cx="0" cy="36" r="1.1"/><circle cx="0" cy="48" r="1.1"/></g><circle r="1.4" fill="#ff3040"/></svg></div>
+<div id="vig"></div>
+<div id="flash"></div>
+<div id="dnums"></div>
+
+<div id="hud">
+  <div id="cross"><i class="h" style="left:-17px;top:-1px" data-s="-1,0"></i><i class="h" style="left:8px;top:-1px" data-s="1,0"></i><i class="v" style="top:-17px;left:-1px" data-s="0,-1"></i><i class="v" style="top:8px;left:-1px" data-s="0,1"></i><i class="dot"></i></div>
+  <div id="hit"></div>
+  <div id="dmgwrap" style="position:absolute;inset:0;opacity:0;transition:opacity .9s"><div id="dmgring" style="position:absolute;left:50%;top:50%;width:0;height:0"><b style="position:absolute;left:-12px;top:-150px;width:0;height:0;border-left:12px solid transparent;border-right:12px solid transparent;border-bottom:28px solid #ff2040;filter:drop-shadow(0 0 8px #f02)"></b></div></div>
+  <canvas id="radar" width="208" height="208"></canvas>
+  <div id="top"><div id="wave">WAVE 1</div><div id="score">0</div></div>
+  <div id="feed"></div>
+  <div id="banner"></div>
+  <div id="tag">HEADSHOT</div>
+  <div id="bl">
+    <div id="wpn"><canvas id="wicon" width="224" height="92"></canvas><div id="winfo"><div id="wname">—</div><div id="wskin"></div></div><div id="ammo">30</div></div>
+    <div class="stat2" id="armorbar"><svg viewBox="0 0 24 24"><path d="M12 2l8 3v6c0 5-3.5 9-8 11-4.5-2-8-6-8-11V5z"/></svg><div class="bar"><div id="armor"></div></div><b id="arnum">0</b></div>
+    <div class="stat2"><svg viewBox="0 0 24 24"><path d="M9 3h6v6h6v6h-6v6H9v-6H3V9h6z"/></svg><div class="bar"><div id="hp"></div></div><b id="hpnum">100</b></div>
+    <div id="gren">GRENADE READY</div>
+  </div>
+  <div class="btn" id="bSwap"><svg viewBox="0 0 24 24"><path d="M4 8h13l-3-3M20 16H7l3 3"/></svg><span>SWAP</span></div>
+  <div class="btn" id="bScope"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 2v6M12 16v6M2 12h6M16 12h6"/></svg><span>AIM</span></div>
+  <div class="btn" id="bRel"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.5-5.8M20 4v5h-5"/></svg><span>RELOAD</span></div>
+  <div class="btn" id="bGren"><svg viewBox="0 0 24 24"><circle cx="12" cy="14" r="6.5"/><path d="M10 7.5h4M12 4v3.5M14 4h3"/></svg><span>FRAG</span><div id="gcd"></div></div>
+  <div class="btn" id="bFire"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="1" fill="#fff"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg><span>FIRE</span></div>
+</div>
+
+<div class="screen" id="start">
+  <h1>REAL <span>WAR</span></h1>
+  <div style="letter-spacing:.3em;font-size:12px;opacity:.7">AR PROTOTYPE · SOLO DRONE DEFENSE</div>
+  <p>Point your phone at the room. Drones close in from every direction — use the radar and red arrows to find them.
+  <b>Shoot their glowing shots out of the air</b> before they hit you. Headshots on the lens deal double damage. A boss arrives every 3rd wave.</p>
+  <p style="font-size:13px;opacity:.65">Desktop: drag to look · <kbd>Space</kbd> fire · <kbd>R</kbd> reload · <kbd>Q</kbd> swap · <kbd>Z</kbd> scope · <kbd>G</kbd> grenade</p>
+  <button class="go" id="goBtn" disabled>LOADING…</button>
+  <div id="status"></div>
+  <div style="position:absolute;bottom:8px;left:0;right:0;font-size:9px;letter-spacing:.06em;opacity:.5;text-transform:none;font-stretch:normal;padding:0 14px">Models (CC BY 4.0, Sketchfab): "AKM reload animation" by Vlasov Daniil · "AKMN" by suspensy · "Colt Peacemaker" by Wilbruh. Grenade: Kenney (CC0). Full credits in assets/licenses/CREDITS.md</div>
+</div>
+
+<div class="screen" id="loadout" style="display:none">
+  <div id="lo">
+    <div id="loL">
+      <div id="loTabs"><button data-t="primary">PRIMARY</button><button data-t="secondary">SIDEARM</button><button data-t="armor">ARMOR</button></div>
+      <div id="loList"></div>
+    </div>
+    <div id="loR">
+      <div>
+        <canvas id="loPrev" width="520" height="210"></canvas>
+        <div id="loName"></div><div id="loRole"></div>
+        <div id="loStats"></div>
+      </div>
+      <div>
+        <div id="loBud"><span>LOADOUT COST</span><b id="loCost"></b></div><div id="loBar"><i></i></div>
+        <button class="go" id="loGo">DEPLOY</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="screen" id="over">
+  <h1 style="color:var(--red)">DOWN</h1>
+  <p id="overTxt"></p>
+  <div style="display:flex;gap:10px"><button class="go" id="againBtn">REDEPLOY</button><button class="go alt" id="loBtn">LOADOUT</button></div>
+</div>
+
+<div id="rotate"><div style="font-size:64px;transform:rotate(90deg)">&#128241;</div><h2 style="letter-spacing:.15em;margin:12px 0 0">ROTATE YOUR PHONE</h2><p style="opacity:.7;margin:6px 0 0">Real War is played in landscape</p></div>
+
+<script>
+  // surface any startup failure on the start screen (helps debugging on phones)
+  (function(){
+    function show(m){ var e=document.getElementById('status'); if(e) e.textContent='Error: '+m; var b=document.getElementById('goBtn'); if(b&&b.disabled){ b.textContent='ERROR'; } }
+    window.addEventListener('error',function(ev){ show((ev.message||'script error')+(ev.filename?' @'+ev.filename.split('/').pop()+':'+ev.lineno:'')); });
+    window.addEventListener('unhandledrejection',function(ev){ show(String(ev.reason&&ev.reason.message||ev.reason)); });
+    if(window.HTMLScriptElement&&HTMLScriptElement.supports&&!HTMLScriptElement.supports('importmap')) show('this browser is too old (no import maps) - update iOS/Chrome');
+  })();
+</script>
+<script type="module" src="game.js"></script>
+</body>
+</html>
