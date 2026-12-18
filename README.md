@@ -23,3 +23,10 @@ Files
 
 Adding a weapon: put a .glb in assets/models/, add an entry in weapons.js (model, kind, scale, view), and give it a setup function
 in models.js (barrel must end up along +z, up +y).
+
+
+## Co-op with friends (up to 4 players)
+- One player taps **CREATE ROOM** and shares the 4-letter code (tap the room tag in game to share a link).
+- Friends type the code and tap **JOIN ROOM** (or open the shared `?room=CODE` link). Joining mid-game works.
+- Everyone fights the same drones and waves. Each player has **3 lives**: when you die you respawn after ~3.5 s (2.5 s spawn protection); at 0 lives you are eliminated and watch. When the whole squad is out, the match ends with a scoreboard; the host can restart.
+- Host-authoritative over WebRTC (PeerJS). Drones orbit each player's own start direction — phones aren't compass-aligned, so friends see the same drones from different real-world directions.

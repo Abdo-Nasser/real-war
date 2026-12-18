@@ -12,3 +12,6 @@ rig were not used (hands are drawn in code from the rig's animated bones). The r
 
 Frag grenade model: Kenney Blaster Kit (CC0) — https://kenney.nl
 three.js (MIT) — https://threejs.org
+
+## PeerJS (multiplayer transport)
+PeerJS 1.5.4, MIT License — see peerjs-MIT.txt. Uses the free public PeerJS signalling server only to introduce players; game data is peer-to-peer.
